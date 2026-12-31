@@ -1,0 +1,152 @@
+/// Zero-allocation legacy Ethereum Keccak-256 (pre-FIPS 202 `0x01` domain
+/// padding, NOT NIST SHA3-256 `0x06`) and streaming ABI function/event
+/// signature hashing (`short_signature`, `long_signature`, `keccak256_into`).
+namespace eth_abi
+
+/// Compute legacy Ethereum Keccak-256 (`0x01` padding, 136-byte rate) of `data`
+/// with zero heap allocations.
+@inline
+pub fn keccak256(data: [u8]) -> Word {
+    Word { bytes: std.crypto.keccak256(data) }
+}
+
+/// Compute legacy Ethereum Keccak-256 of `data` directly into `out[0..32]` with
+/// zero heap allocations. Fails with `AbiError.BufferTooSmall` if `out.len() < 32`.
+@inline
+pub fn keccak256_into(data: [u8], mut out: [u8]) fails { AbiError } {
+    if out.len() < WORD_LEN {
+        fail .BufferTooSmall
+    }
+    std.crypto.keccak256_into(data, mut out[0u64..WORD_LEN])
+}
+
+/// Compute the 4-byte Ethereum function selector directly from canonical
+/// signature bytes (e.g. `"transfer(address,uint256)"`) with zero heap allocations.
+@inline
+pub fn short_signature_bytes(signature: [u8]) -> Selector {
+    let digest: [u8; 32] = std.crypto.keccak256(signature)
+    Selector { bytes: [digest[0u64], digest[1u64], digest[2u64], digest[3u64]] }
+}
+
+/// Compute the 4-byte Ethereum function selector from a canonical signature string
+/// (e.g. `"transfer(address,uint256)"`) with zero heap allocations.
+@inline
+pub fn short_signature_str(signature: str) -> Selector {
+    short_signature_bytes(signature)
+}
+
+/// Compute the full 32-byte Ethereum event topic0 directly from canonical
+/// signature bytes (e.g. `"Transfer(address,address,uint256)"`) with zero heap allocations.
+@inline
+pub fn long_signature_bytes(signature: [u8]) -> Word {
+    Word { bytes: std.crypto.keccak256(signature) }
+}
+
+/// Compute the full 32-byte Ethereum event topic0 from a canonical signature string
+/// with zero heap allocations.
+@inline
+pub fn long_signature_str(signature: str) -> Word {
+    Word { bytes: std.crypto.keccak256(signature) }
+}
+
+/// Extract the leading 4-byte function selector from calldata.
+@inline
+pub fn selector_from_calldata(calldata: [u8]) -> Selector fails { AbiError } {
+    if calldata.len() < SELECTOR_LEN {
+        fail .TruncatedData
+    }
+    Selector {
+        bytes: [calldata[0u64], calldata[1u64], calldata[2u64], calldata[3u64]],
+    }
+}
+
+/// Feed the decimal ASCII digits of `n` directly into a streaming `Keccak256`
+/// hasher using a fixed stack buffer (zero heap allocations).
+priv fn hash_u64_decimal(mut h: std.crypto.Keccak256, n: u64) {
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = 20u64
+    let v: u64 = n
+    if v == 0u64 {
+        pos = 19u64
+        buf[19u64] = 0x30u8
+    } else {
+        while v > 0u64 {
+            pos -= 1u64
+            buf[pos] = (0x30u64 + (v % 10u64)).to_u8()
+            v /= 10u64
+        }
+    }
+    h.update(buf[pos..20u64])
+}
+
+/// Stream the canonical Solidity ABI type string of `p` directly into `h`
+/// with zero heap allocations.
+priv fn hash_param_type(mut h: std.crypto.Keccak256, p: ParamType) {
+    match p {
+        .Address => h.update("address"),
+        .Bytes => h.update("bytes"),
+        .Bool => h.update("bool"),
+        .String => h.update("string"),
+        .FixedBytes(len) => {
+            h.update("bytes")
+            hash_u64_decimal(mut h, len)
+        }
+        .Int(bits) => {
+            h.update("int")
+            hash_u64_decimal(mut h, bits)
+        }
+        .Uint(bits) => {
+            h.update("uint")
+            hash_u64_decimal(mut h, bits)
+        }
+        .Array(elem) => {
+            hash_param_type(mut h, elem.view())
+            h.update("[]")
+        }
+        .FixedArray { elem, len } => {
+            hash_param_type(mut h, elem.view())
+            h.update("[")
+            hash_u64_decimal(mut h, len)
+            h.update("]")
+        }
+        .Tuple(params) => {
+            h.update("(")
+            let i: u64 = 0u64
+            let n: u64 = params.len()
+            while i < n {
+                if i > 0u64 {
+                    h.update(",")
+                }
+                hash_param_type(mut h, params[i])
+                i += 1u64
+            }
+            h.update(")")
+        }
+    }
+}
+
+/// Stream `"{name}({p0},{p1},...)"` directly into Keccak-256 and return the
+/// 32-byte digest with zero heap allocations (parity with `ethabi::long_signature`).
+pub fn long_signature(name: str, params: [ParamType]) -> Word {
+    let h: std.crypto.Keccak256 = std.crypto.Keccak256.new()
+    h.update(name)
+    h.update("(")
+    let i: u64 = 0u64
+    let n: u64 = params.len()
+    while i < n {
+        if i > 0u64 {
+            h.update(",")
+        }
+        hash_param_type(mut h, params[i])
+        i += 1u64
+    }
+    h.update(")")
+    Word { bytes: h.finish() }
+}
+
+/// Compute the 4-byte Ethereum function selector for `name` and `params` with
+/// zero heap allocations (parity with `ethabi::short_signature`).
+pub fn short_signature(name: str, params: [ParamType]) -> Selector {
+    let w: Word = long_signature(name, params)
+    Selector { bytes: [w.bytes[0u64], w.bytes[1u64], w.bytes[2u64], w.bytes[3u64]] }
+}

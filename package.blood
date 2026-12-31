@@ -1,0 +1,12 @@
+/// Pure Blood Ethereum Contract ABI encoder, decoder, Keccak-256 signature
+/// calculator, human-readable signature parser, Solidity `encode_packed`, and
+/// zero-allocation `AbiCursor` / `SliceAbiWriter` wire codecs with full
+/// semantic parity against `ethabi 18.0.0`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "eth_abi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

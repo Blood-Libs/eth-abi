@@ -1,0 +1,534 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `eth_abi`.
+namespace eth_abi
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_keccak256_and_signatures(
+    transfer_params: [ParamType],
+    event_params: [ParamType],
+) -> u64 fails { AbiError } {
+    let w_empty: Word = keccak256([])
+    assert w_empty.bytes[0u64] == 0xc5u8 && w_empty.bytes[31u64] == 0x70u8
+
+    let dst: [u8; 32] = [0u8; 32]
+    keccak256_into("abc", mut dst)?
+    assert dst[0u64] == 0x4eu8 && dst[31u64] == 0x45u8
+
+    let s1: Selector = short_signature_str("transfer(address,uint256)")
+    let s2: Selector = short_signature("transfer", transfer_params)
+    assert s1 == s2
+    assert s1.to_u32() == 0xa905_9cbbu32
+
+    let t1: Word = long_signature_str("Transfer(address,address,uint256)")
+    let t2: Word = long_signature("Transfer", event_params)
+    assert t1 == t2
+    assert t1.bytes[0u64] == 0xddu8 && t1.bytes[31u64] == 0xefu8
+
+    let small: [u8; 4] = [0u8; 4]
+    assert (try keccak256_into("abc", mut small)) == .Err(.BufferTooSmall)
+
+    s1.to_u32().to_u64() + t1.bytes[0u64].to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_slice_writer_and_cursor_roundtrip() -> u64 fails { AbiError } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let sel: Selector = short_signature_str("batchOrder(string,(address,int256,bytes32,bool)[],bytes)")
+    let maker0: Address = Address { bytes: [0x11u8; 20] }
+    let maker1: Address = Address { bytes: [0x22u8; 20] }
+    let h0: [u8; 32] = [0xaau8; 32]
+    let h1: [u8; 32] = [0xbbu8; 32]
+    let extra: [u8; 65] = [0x77u8; 65]
+
+    let w: SliceAbiWriter = SliceAbiWriter.new()
+    w.write_selector(mut buf, sel)?
+    let slot_memo: OffsetSlot = w.reserve_offset(mut buf)?
+    let slot_orders: OffsetSlot = w.reserve_offset(mut buf)?
+    let slot_extra: OffsetSlot = w.reserve_offset(mut buf)?
+    w.write_str_tail(mut buf, slot_memo, "order-batch-zero-alloc")?
+    let saved: u64 = w.begin_array_tail(mut buf, slot_orders, 2u64)?
+    w.write_address(mut buf, maker0)?
+    w.write_i64(mut buf, -987_654i64)?
+    w.write_bytes32(mut buf, h0)?
+    w.write_bool(mut buf, true)?
+    w.write_address(mut buf, maker1)?
+    w.write_i64(mut buf, 123_456i64)?
+    w.write_bytes32(mut buf, h1)?
+    w.write_bool(mut buf, false)?
+    w.end_frame(saved)
+    w.write_bytes_tail(mut buf, slot_extra, extra)?
+
+    let total: u64 = w.written_len()
+    let pair: (Selector, AbiCursor) = AbiCursor.from_calldata(buf[0u64..total])?
+    assert pair.0 == sel
+    let cur: AbiCursor = pair.1
+    let memo: [u8] = cur.read_str_bytes()?
+    assert std.bytes.eq(memo, "order-batch-zero-alloc")
+    let arr: (AbiCursor, u64) = cur.enter_array()?
+    assert arr.1 == 2u64
+    let oc: AbiCursor = arr.0
+    assert oc.read_address_strict()? == maker0
+    assert oc.read_i64()? == -987_654i64
+    assert std.bytes.eq(oc.read_bytes32()?, h0)
+    assert oc.read_bool()?
+    assert oc.read_address_strict()? == maker1
+    assert oc.read_i64()? == 123_456i64
+    assert std.bytes.eq(oc.read_bytes32()?, h1)
+    assert !oc.read_bool()?
+    let got_extra: [u8] = cur.read_bytes_view()?
+    assert std.bytes.eq(got_extra, extra)
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_multicall_bytes_array() -> u64 fails { AbiError } {
+    let buf: [u8; 512] = [0u8; 512]
+    let sel: Selector = short_signature_str("multicall(uint256,bytes[])")
+    let p0: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let p1: [u8; 33] = [0x33u8; 33]
+    let p2: [u8; 0] = []
+
+    let w: SliceAbiWriter = SliceAbiWriter.new()
+    w.write_selector(mut buf, sel)?
+    w.write_u64(mut buf, 1_750_000_000u64)?
+    let slot_arr: OffsetSlot = w.reserve_offset(mut buf)?
+    let prev: u64 = w.begin_array_tail(mut buf, slot_arr, 3u64)?
+    let hstart: u64 = w.reserve_offset_array(mut buf, 3u64)?
+    w.patch_offset_at(mut buf, hstart, w.frame_base)?
+    w.write_dynamic_bytes_body(mut buf, p0)?
+    w.patch_offset_at(mut buf, hstart + 32u64, w.frame_base)?
+    w.write_dynamic_bytes_body(mut buf, p1)?
+    w.patch_offset_at(mut buf, hstart + 64u64, w.frame_base)?
+    w.write_dynamic_bytes_body(mut buf, p2)?
+    w.end_frame(prev)
+
+    let total: u64 = w.written_len()
+    let pair: (Selector, AbiCursor) = AbiCursor.from_calldata(buf[0u64..total])?
+    assert pair.0 == sel
+    let cur: AbiCursor = pair.1
+    assert cur.read_u64()? == 1_750_000_000u64
+    let arr: (AbiCursor, u64) = cur.enter_array()?
+    assert arr.1 == 3u64
+    let ac: AbiCursor = arr.0
+    assert std.bytes.eq(ac.read_bytes_view()?, p0)
+    assert std.bytes.eq(ac.read_bytes_view()?, p1)
+    assert ac.read_bytes_view()?.len() == 0u64
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_u256_i256_and_hex() -> u64 fails { AbiError } {
+    let raw: [u8; 32] = [0u8; 32]
+    let hex_buf: [u8; 64] = [0u8; 64]
+    let u: U256 = U256.from_limbs(1u64, 2u64, 3u64, 4u64)
+    u.write_be_into(mut raw, 0u64)?
+    let u2: U256 = U256.from_be_slice(raw, 0u64)?
+    assert u2 == u
+    let nhex: u64 = hex_encode_into(raw, mut hex_buf)?
+    assert nhex == 64u64
+    let round: [u8; 32] = [0u8; 32]
+    hex_decode_exact_into(hex_buf, mut round)?
+    assert std.bytes.eq(raw, round)
+
+    let neg: I256 = I256.from_i64(-123_456_789i64)
+    assert neg.as_i64() == .Some(-123_456_789i64)
+    let se: I256 = I256.sign_extend(U256.from_u64(0x8000u64), 16u64)?
+    assert se == I256.from_i64(-32768i64)
+    assert se.fits_bits(16u64)
+    assert !se.fits_bits(8u64)
+
+    // Error paths must also allocate zero heap bytes
+    assert (try hex_decode_exact_into("zz", mut round)) == .Err(.InvalidHex)
+    assert (try U256.from_be_slice(raw[0u64..16u64], 0u64)) == .Err(.TruncatedData)
+    nhex + u2.w3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_exact_input_single() -> u64 fails { AbiError } {
+    let buf: [u8; 260] = [0u8; 260]
+    let sel: Selector = short_signature_str(
+        "exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))",
+    )
+    let t_in: Address = Address { bytes: [0xc0u8; 20] }
+    let t_out: Address = Address { bytes: [0xa0u8; 20] }
+    let recip: Address = Address { bytes: [0xd8u8; 20] }
+    let amt_in: U256 = U256.from_u128_parts(1u64, 500_000u64)
+    let amt_min: U256 = U256.from_u128_parts(0u64, 495_000u64)
+    let deadline: U256 = U256.from_u64(1_890_000_000u64)
+    let sqrt_lim: U256 = U256.from_limbs(0u64, 0x0000_0000_1234_5678u64, 0x9abc_def0_1122_3344u64, 0x5566_7788u64)
+
+    let w: SliceAbiWriter = SliceAbiWriter.new()
+    w.write_selector(mut buf, sel)?
+    w.write_address(mut buf, t_in)?
+    w.write_address(mut buf, t_out)?
+    w.write_u32(mut buf, 3000u32)?
+    w.write_address(mut buf, recip)?
+    w.write_u256(mut buf, deadline)?
+    w.write_u256(mut buf, amt_in)?
+    w.write_u256(mut buf, amt_min)?
+    w.write_u256(mut buf, sqrt_lim)?
+    assert w.written_len() == 260u64
+
+    let pair: (Selector, AbiCursor) = AbiCursor.from_calldata(buf)?
+    assert pair.0 == sel
+    let c: AbiCursor = pair.1
+    assert c.read_address_strict()? == t_in
+    assert c.read_address_strict()? == t_out
+    assert c.read_u32()? == 3000u32
+    assert c.read_address_strict()? == recip
+    assert c.read_u256()? == deadline
+    assert c.read_u256()? == amt_in
+    assert c.read_u256()? == amt_min
+    assert c.read_u256()? == sqrt_lim
+    assert c.remaining() == 0u64
+    260u64
+}
+
+test "budget_zero_alloc_keccak256_and_signatures" {
+    let tp: Vec<ParamType> = [.Address, .Uint(256u64)]
+    let ep: Vec<ParamType> = [.Address, .Address, .Uint(256u64)]
+    assert proof_zero_alloc_keccak256_and_signatures(tp.view_of(), ep.view_of())? > 0u64
+}
+
+test "budget_zero_alloc_slice_writer_and_cursor_roundtrip" {
+    assert proof_zero_alloc_slice_writer_and_cursor_roundtrip()? > 300u64
+}
+
+test "budget_zero_alloc_multicall_bytes_array" {
+    assert proof_zero_alloc_multicall_bytes_array()? > 200u64
+}
+
+test "budget_zero_alloc_u256_i256_and_hex" {
+    assert proof_zero_alloc_u256_i256_and_hex()? == 68u64
+}
+
+test "budget_zero_alloc_exact_input_single" {
+    assert proof_zero_alloc_exact_input_single()? == 260u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+priv fn tape_u256(mut t: std.Tape) -> U256 {
+    U256.from_limbs(tape_u64(mut t), tape_u64(mut t), tape_u64(mut t), tape_u64(mut t))
+}
+
+priv fn tape_address(mut t: std.Tape) -> Address {
+    let b: [u8; 20] = [0u8; 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        b[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    Address { bytes: b }
+}
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    v
+}
+
+priv fn tape_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte((0x20u64 + t.pick(95u64)).to_u8())
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+test "property_roundtrip_primitives_and_signed_ints" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let addr: Address = tape_address(mut t)
+    let b: bool = t.pick(2u64) == 1u64
+    let u: U256 = tape_u256(mut t)
+    let neg_sign: bool = t.pick(2u64) == 1u64
+    let mag: i64 = t.pick(1_000_000_000u64).to_i64()
+    let signed_val: I256 = I256.from_i64(if neg_sign { -mag } else { mag })
+    let fb_len: u64 = 1u64 + t.pick(32u64)
+    let fb_vec: Vec<u8> = Vec.with_capacity(fb_len)
+    let fi: u64 = 0u64
+    while fi < fb_len {
+        fb_vec.push(t.pick(256u64).to_u8())
+        fi += 1u64
+    }
+    let dyn_b: Vec<u8> = tape_bytes(mut t, 80u64)
+    let dyn_s: str = tape_ascii_str(mut t, 64u64)
+
+    let types: Vec<ParamType> = [
+        .Address,
+        .Bool,
+        .Uint(256u64),
+        .Int(256u64),
+        .FixedBytes(fb_len),
+        .Bytes,
+        .String,
+    ]
+    let tokens: Vec<Token> = [
+        .Address(addr),
+        .Bool(b),
+        .Uint(u),
+        .Int(signed_val),
+        .FixedBytes(move fb_vec),
+        .Bytes(move dyn_b),
+        .String(move dyn_s),
+    ]
+    assert Token.types_check(tokens.view_of(), types.view_of())
+
+    let enc: Vec<u8> = encode(tokens.view_of())
+    assert (enc.len() & 31u64) == 0u64
+    let dec: Vec<Token> = decode_whole(types.view_of(), enc.view_of())?
+    assert dec.len() == tokens.len()
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        assert dec[i] == tokens[i]
+        i += 1u64
+    }
+}
+
+test "property_roundtrip_nested_tuples_and_dynamic_arrays" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(5u64)
+    let orders: Vec<Token> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let m: Address = tape_address(mut t)
+        let d: I256 = I256.from_raw(tape_u256(mut t))
+        let h: Vec<u8> = Vec.with_capacity(32u64)
+        let k: u64 = 0u64
+        while k < 32u64 {
+            h.push(t.pick(256u64).to_u8())
+            k += 1u64
+        }
+        let buy: bool = t.pick(2u64) == 1u64
+        orders.push(.Tuple([.Address(m), .Int(d), .FixedBytes(move h), .Bool(buy)]))
+        i += 1u64
+    }
+
+    let dyn_tuple: Token = .Tuple([
+        .String(tape_ascii_str(mut t, 40u64)),
+        .Array(move orders),
+        .Bytes(tape_bytes(mut t, 70u64)),
+    ])
+    let types: Vec<ParamType> = [
+        .Tuple([
+            .String,
+            ParamType.array(.Tuple([.Address, .Int(256u64), .FixedBytes(32u64), .Bool])),
+            .Bytes,
+        ]),
+    ]
+    let tokens: Vec<Token> = [move dyn_tuple]
+    let enc: Vec<u8> = encode(tokens.view_of())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_into(tokens.view_of(), mut buf)
+    assert std.bytes.eq(enc.view_of(), buf.view_of())
+
+    let dec: Vec<Token> = decode_whole(types.view_of(), enc.view_of())?
+    assert dec.len() == 1u64
+    assert dec[0u64] == tokens[0u64]
+}
+
+test "property_cursor_writer_agrees_with_dynamic_codec" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sel: Selector = short_signature_str("multicall(uint256,bytes[])")
+    let deadline: U256 = tape_u256(mut t)
+    let count: u64 = t.pick(6u64)
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let tok_blobs: Vec<Token> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let b: Vec<u8> = tape_bytes(mut t, 96u64)
+        tok_blobs.push(.Bytes(b.clone()))
+        blobs.push(move b)
+        i += 1u64
+    }
+
+    let expected: Vec<u8> = encode_call(sel, [.Uint(deadline), .Array(move tok_blobs)])
+
+    let out: [u8; 2048] = [0u8; 2048]
+    let w: SliceAbiWriter = SliceAbiWriter.new()
+    w.write_selector(mut out, sel)?
+    w.write_u256(mut out, deadline)?
+    let slot: OffsetSlot = w.reserve_offset(mut out)?
+    let prev: u64 = w.begin_array_tail(mut out, slot, count)?
+    let hstart: u64 = w.reserve_offset_array(mut out, count)?
+    let j: u64 = 0u64
+    while j < count {
+        w.patch_offset_at(mut out, hstart + j * 32u64, w.frame_base)?
+        w.write_dynamic_bytes_body(mut out, blobs[j].view_of())?
+        j += 1u64
+    }
+    w.end_frame(prev)
+
+    assert w.written_len() == expected.len()
+    assert std.bytes.eq(out[0u64..w.written_len()], expected.view_of())
+
+    let pair: (Selector, AbiCursor) = AbiCursor.from_calldata(out[0u64..w.written_len()])?
+    assert pair.0 == sel
+    let cur: AbiCursor = pair.1
+    assert cur.read_u256()? == deadline
+    let arr: (AbiCursor, u64) = cur.enter_array()?
+    assert arr.1 == count
+    let ac: AbiCursor = arr.0
+    let k: u64 = 0u64
+    while k < count {
+        assert std.bytes.eq(ac.read_bytes_view()?, blobs[k].view_of())
+        k += 1u64
+    }
+}
+
+priv fn tape_param_type(mut t: std.Tape, depth: u64) -> ParamType {
+    let cap: u64 = if depth >= 2u64 { 7u64 } else { 10u64 }
+    let kind: u64 = t.pick(cap)
+    match kind {
+        0u64 => .Address,
+        1u64 => .Bool,
+        2u64 => .Bytes,
+        3u64 => .String,
+        4u64 => .Uint((1u64 + t.pick(32u64)) * 8u64),
+        5u64 => .Int((1u64 + t.pick(32u64)) * 8u64),
+        6u64 => .FixedBytes(1u64 + t.pick(32u64)),
+        7u64 => ParamType.array(tape_param_type(mut t, depth + 1u64)),
+        8u64 => ParamType.fixed_array(tape_param_type(mut t, depth + 1u64), 1u64 + t.pick(4u64)),
+        _ => {
+            let n: u64 = 1u64 + t.pick(3u64)
+            let fields: Vec<ParamType> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                fields.push(tape_param_type(mut t, depth + 1u64))
+                i += 1u64
+            }
+            .Tuple(move fields)
+        }
+    }
+}
+
+test "property_param_type_parse_format_and_signature_streaming" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = 1u64 + t.pick(4u64)
+    let params: Vec<ParamType> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: ParamType = tape_param_type(mut t, 0u64)
+        let canon: str = p.format_canonical()
+        let reparsed: ParamType = parse_param_type(canon)?
+        assert reparsed == p
+        params.push(move p)
+        i += 1u64
+    }
+
+    let sig_str: str = format_canonical_signature("swapExec", params.view_of())
+    let parsed_sig: FunctionSignature = parse_function_signature(sig_str)?
+    assert parsed_sig.name == "swapExec"
+    assert parsed_sig.params.len() == params.len()
+    assert parsed_sig.selector == short_signature("swapExec", params.view_of())
+    assert parsed_sig.selector == short_signature_str(sig_str)
+    assert parsed_sig.topic0() == long_signature_str(sig_str)
+}
+
+test "property_i256_arithmetic_and_sign_extension_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a_raw: i64 = tape_u64(mut t).to_i64()
+    let b_raw: i64 = tape_u64(mut t).to_i64()
+    let a: I256 = I256.from_i64(a_raw)
+    let b: I256 = I256.from_i64(b_raw)
+    assert a.as_i64() == .Some(a_raw)
+    assert b.as_i64() == .Some(b_raw)
+    assert a.cmp(b) == a_raw.cmp(b_raw)
+    assert a.neg_wrapping().neg_wrapping() == a
+
+    let width: u64 = (1u64 + t.pick(32u64)) * 8u64
+    let r: U256 = tape_u256(mut t)
+    let ext1: I256 = I256.sign_extend(r, width)?
+    let ext2: I256 = I256.sign_extend(ext1.raw, width)?
+    assert ext1 == ext2
+    assert ext1.fits_bits(width)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_decode_and_cursor_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 256u64)
+    let sl: [u8] = raw.view_of()
+
+    // Feed untrusted bytes across static, dynamic, nested tuple, and array decoders
+    let _ = try decode([.Address, .Uint(256u64)], sl)
+    let _ = try decode_whole([.Bool, .String, .Bytes], sl)
+    let _ = try decode(
+        [.String, ParamType.array(.Tuple([.Address, .Int(256u64), .FixedBytes(32u64), .Bool])), .Bytes],
+        sl,
+    )
+    let _ = try decode([ParamType.array(ParamType.array(.Bytes))], sl)
+
+    // Exercise AbiCursor on arbitrary bytes
+    let cur: AbiCursor = AbiCursor.new(sl)
+    let _ = try cur.read_address_strict()
+    let _ = try cur.read_bool()
+    let _ = try cur.read_bytes_view()
+    let _ = try cur.read_str_bytes()
+    let _ = try cur.enter_array()
+    assert sl.len() <= 256u64
+}
+
+test "fuzz_signatures_and_mutated_calldata_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Fuzz type & signature parsers with biased grammar characters
+    let alphabet: [u8; 22] = [
+        0x28u8, 0x29u8, 0x5Bu8, 0x5Du8, 0x2Cu8, 0x20u8, 0x30u8, 0x32u8,
+        0x38u8, 0x75u8, 0x69u8, 0x6Eu8, 0x74u8, 0x62u8, 0x79u8, 0x65u8,
+        0x73u8, 0x61u8, 0x64u8, 0x72u8, 0x00u8, 0xFFu8,
+    ]
+    let slen: u64 = t.pick(48u64)
+    let sbuf: Vec<u8> = Vec.with_capacity(slen)
+    let i: u64 = 0u64
+    while i < slen {
+        let ch: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(22u64)]
+        }
+        sbuf.push(ch)
+        i += 1u64
+    }
+    let _ = try parse_param_type_bytes(sbuf.view_of())
+    let lossy: str = std.text.from_utf8_lossy(sbuf.view_of())
+    let _ = try parse_function_signature(lossy)
+
+    // Mutate and truncate valid ABI calldata — decoder must never trap
+    let valid: Vec<u8> = encode([
+        .String("venue"),
+        .Array([.Tuple([.Address(Address { bytes: [0x11u8; 20] }), Token.int_i64(-1i64)])]),
+        .Bytes([0x01u8, 0x02u8, 0x03u8]),
+    ])
+    let n: u64 = valid.len()
+    let idx: u64 = t.pick(n)
+    valid[idx] = t.pick(256u64).to_u8()
+    let cut: u64 = t.pick(n + 1u64)
+    let _ = try decode_whole(
+        [.String, ParamType.array(.Tuple([.Address, .Int(256u64)])), .Bytes],
+        valid.view_of()[0u64..cut],
+    )
+    assert cut <= n
+}

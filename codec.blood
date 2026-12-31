@@ -1,0 +1,813 @@
+/// Full dynamic Ethereum ABI encoder (`encode`, `encode_into`, `encode_call`),
+/// decoder (`decode`, `decode_whole`, `decode_call`), and Solidity tight-packing
+/// (`encode_packed`, `encode_packed_into`, `encode_packed_typed`) with complete
+/// semantic parity against `ethabi 18.0.0`.
+namespace eth_abi
+
+// ---------------------------------------------------------------------------
+// 1. Dynamic ABI Encoder (`encode` / `encode_into` / `encode_call`)
+// ---------------------------------------------------------------------------
+
+/// Compute exact ABI head byte length of a single `Token`.
+priv fn token_head_len(t: Token) -> u64 {
+    match t {
+        .Address(_) | .Int(_) | .Uint(_) | .Bool(_) | .Bytes(_) | .String(_) | .Array(_) => WORD_LEN,
+        .FixedBytes(bytes) => pad32_len(bytes.len()),
+        .FixedArray(items) => {
+            if t.is_dynamic() {
+                WORD_LEN
+            } else {
+                tokens_head_len(items.view_of())
+            }
+        }
+        .Tuple(items) => {
+            if t.is_dynamic() {
+                WORD_LEN
+            } else {
+                tokens_head_len(items.view_of())
+            }
+        }
+    }
+}
+
+/// Compute exact ABI tail byte length of a single `Token`.
+priv fn token_tail_len(t: Token) -> u64 {
+    match t {
+        .Address(_) | .Int(_) | .Uint(_) | .Bool(_) | .FixedBytes(_) => 0u64,
+        .Bytes(bytes) => WORD_LEN + pad32_len(bytes.len()),
+        .String(s) => WORD_LEN + pad32_len(s.len()),
+        .Array(items) => WORD_LEN + tokens_total_len(items.view_of()),
+        .FixedArray(items) => {
+            if t.is_dynamic() {
+                tokens_total_len(items.view_of())
+            } else {
+                0u64
+            }
+        }
+        .Tuple(items) => {
+            if t.is_dynamic() {
+                tokens_total_len(items.view_of())
+            } else {
+                0u64
+            }
+        }
+    }
+}
+
+priv fn tokens_head_len(tokens: [Token]) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+    while i < n {
+        sum += token_head_len(tokens[i])
+        i += 1u64
+    }
+    sum
+}
+
+priv fn tokens_total_len(tokens: [Token]) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+    while i < n {
+        let tk: Token = tokens[i]
+        sum += token_head_len(tk) + token_tail_len(tk)
+        i += 1u64
+    }
+    sum
+}
+
+/// Write a big-endian `u64` into the low 8 bytes of a pre-zeroed 32-byte word.
+@inline(always)
+priv fn put_word_u64(mut out: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_be_slice(mut out, at + 24u64, v)
+}
+
+/// Write a `U256` into a 32-byte word at `at`.
+@inline(always)
+priv fn put_word_u256(mut out: [u8], at: u64, u: U256) {
+    std.bytes.store_u64_be_slice(mut out, at, u.w0)
+    std.bytes.store_u64_be_slice(mut out, at + 8u64, u.w1)
+    std.bytes.store_u64_be_slice(mut out, at + 16u64, u.w2)
+    std.bytes.store_u64_be_slice(mut out, at + 24u64, u.w3)
+}
+
+/// Write a single static primitive or inline static composite directly into a pre-zeroed `out`.
+priv fn write_static_token_sized(mut out: [u8], mut pos: u64, t: Token) -> u64 {
+    match t {
+        .Address(addr) => {
+            let _ = std.slice.copy_bytes(mut out[pos + 12u64..pos + WORD_LEN], addr.bytes)
+            pos + WORD_LEN
+        }
+        .Bool(b) => {
+            if b {
+                out[pos + 31u64] = 1u8
+            }
+            pos + WORD_LEN
+        }
+        .Uint(u) => {
+            put_word_u256(mut out, pos, u)
+            pos + WORD_LEN
+        }
+        .Int(x) => {
+            put_word_u256(mut out, pos, x.raw)
+            pos + WORD_LEN
+        }
+        .FixedBytes(bytes) => {
+            let sl: [u8] = bytes.view_of()
+            let slen: u64 = sl.len()
+            if slen == 0u64 {
+                pos
+            } else {
+                let _ = std.slice.copy_bytes(mut out[pos..pos + slen], sl)
+                pos + pad32_len(slen)
+            }
+        }
+        .FixedArray(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                pos = write_static_token_sized(mut out, mut pos, items[i])
+                i += 1u64
+            }
+            pos
+        }
+        .Tuple(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                pos = write_static_token_sized(mut out, mut pos, items[i])
+                i += 1u64
+            }
+            pos
+        }
+        _ => pos,
+    }
+}
+
+/// Write a dynamic `bytes` / `string` body (`len` word + right-padded bytes) into pre-zeroed `out`.
+priv fn write_dynamic_bytes_sized(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    let slen: u64 = src.len()
+    put_word_u64(mut out, pos, slen)
+    let body_at: u64 = pos + WORD_LEN
+    if slen == 0u64 {
+        body_at
+    } else {
+        let _ = std.slice.copy_bytes(mut out[body_at..body_at + slen], src)
+        body_at + pad32_len(slen)
+    }
+}
+
+/// Encode a sequence of tokens into a pre-zeroed, exact-sized `out` buffer starting at `start_pos`.
+priv fn write_token_list_sized(mut out: [u8], start_pos: u64, tokens: [Token]) -> u64 {
+    let n: u64 = tokens.len()
+    let heads_len: u64 = tokens_head_len(tokens)
+    let tail_offset: u64 = heads_len
+    let pos: u64 = start_pos
+
+    // Pass 1: emit head words (static inline values or dynamic relative offsets).
+    let i: u64 = 0u64
+    while i < n {
+        let tk: Token = tokens[i]
+        if tk.is_dynamic() {
+            put_word_u64(mut out, pos, tail_offset)
+            pos += WORD_LEN
+            tail_offset += token_tail_len(tk)
+        } else {
+            pos = write_static_token_sized(mut out, mut pos, tk)
+        }
+        i += 1u64
+    }
+
+    // Pass 2: emit dynamic tails in exact head order.
+    let j: u64 = 0u64
+    while j < n {
+        let tk: Token = tokens[j]
+        match tk {
+            .Bytes(bytes) => {
+                pos = write_dynamic_bytes_sized(mut out, pos, bytes.view_of())
+            }
+            .String(s) => {
+                pos = write_dynamic_bytes_sized(mut out, pos, s)
+            }
+            .Array(items) => {
+                put_word_u64(mut out, pos, items.len())
+                pos = write_token_list_sized(mut out, pos + WORD_LEN, items.view_of())
+            }
+            .FixedArray(items) => {
+                if tk.is_dynamic() {
+                    pos = write_token_list_sized(mut out, pos, items.view_of())
+                }
+            }
+            .Tuple(items) => {
+                if tk.is_dynamic() {
+                    pos = write_token_list_sized(mut out, pos, items.view_of())
+                }
+            }
+            _ => (),
+        }
+        j += 1u64
+    }
+    pos
+}
+
+/// Append ABI-encoded `tokens` directly into a reusable `std.bytes.Bytes` buffer
+/// using a single pre-sized reservation (zero intermediate `Mediate`/`Word` trees).
+pub fn encode_into(tokens: [Token], mut out: std.bytes.Bytes) {
+    let need: u64 = tokens_total_len(tokens)
+    if need == 0u64 {
+        return ()
+    }
+    let start: u64 = out.len()
+    out.resize(start + need, 0u8)
+    let _ = write_token_list_sized(mut out.slice_mut(start, start + need), 0u64, tokens)
+}
+
+/// Encode `tokens` into an ABI-compliant `Vec<u8>` (parity with `ethabi::encode`).
+pub fn encode(tokens: [Token]) -> Vec<u8> {
+    let need: u64 = tokens_total_len(tokens)
+    if need == 0u64 {
+        return []
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need)
+    encode_into(tokens, mut buf)
+    buf.into_vec()
+}
+
+/// Append 4-byte `selector` followed by ABI-encoded `tokens` into `out`.
+pub fn encode_call_into(selector: Selector, tokens: [Token], mut out: std.bytes.Bytes) {
+    let body_need: u64 = tokens_total_len(tokens)
+    out.reserve(SELECTOR_LEN + body_need)
+    out.push_bytes(selector.bytes)
+    encode_into(tokens, mut out)
+}
+
+/// Encode a complete Ethereum contract call (`selector || encode(tokens)`).
+pub fn encode_call(selector: Selector, tokens: [Token]) -> Vec<u8> {
+    let body_need: u64 = tokens_total_len(tokens)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SELECTOR_LEN + body_need)
+    encode_call_into(selector, tokens, mut buf)
+    buf.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dynamic ABI Decoder (`decode` / `decode_whole` / `decode_call`)
+// ---------------------------------------------------------------------------
+
+priv struct DecodedItem {
+    priv token: Token,
+    priv next_head: u64,
+    priv max_end: u64,
+}
+
+@inline(always)
+priv fn u64_max(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn decode_param_at(
+    param: ParamType,
+    data: [u8],
+    offset: u64,
+    depth: u64,
+) -> DecodedItem fails { AbiError } {
+    if depth > MAX_NESTING_DEPTH {
+        fail .DepthLimitExceeded
+    }
+    let n: u64 = data.len()
+    match param {
+        .Address => {
+            if offset > n || n - offset < WORD_LEN {
+                fail .TruncatedData
+            }
+            let addr: [u8; 20] = [0u8; 20]
+            let _ = std.slice.copy_bytes(mut addr, data[offset + 12u64..offset + WORD_LEN])
+            let end_pos: u64 = offset + WORD_LEN
+            DecodedItem {
+                token: .Address(Address { bytes: addr }),
+                next_head: end_pos,
+                max_end: end_pos,
+            }
+        }
+        .Int(_) => {
+            let x: I256 = I256.from_be_slice(data, offset)?
+            let end_pos: u64 = offset + WORD_LEN
+            DecodedItem { token: .Int(x), next_head: end_pos, max_end: end_pos }
+        }
+        .Uint(_) => {
+            let u: U256 = U256.from_be_slice(data, offset)?
+            let end_pos: u64 = offset + WORD_LEN
+            DecodedItem { token: .Uint(u), next_head: end_pos, max_end: end_pos }
+        }
+        .Bool => {
+            if offset > n || n - offset < WORD_LEN {
+                fail .TruncatedData
+            }
+            let w0: u64 = std.bytes.load_u64_be(data, offset)
+            let w1: u64 = std.bytes.load_u64_be(data, offset + 8u64)
+            let w2: u64 = std.bytes.load_u64_be(data, offset + 16u64)
+            let w3: u64 = std.bytes.load_u64_be(data, offset + 24u64)
+            if (w0 | w1 | w2) != 0u64 || w3 > 1u64 {
+                fail .InvalidBool
+            }
+            let end_pos: u64 = offset + WORD_LEN
+            DecodedItem { token: .Bool(w3 == 1u64), next_head: end_pos, max_end: end_pos }
+        }
+        .FixedBytes(len) => {
+            // Exact parity with `ethabi 18.0.0`: `FixedBytes(0)` succeeds on empty slice,
+            // non-zero `FixedBytes(len)` takes `len` left-aligned bytes and advances by 32
+            // (or `pad32_len(len)` if `len > 32`).
+            if offset > n || len > n - offset {
+                fail .TruncatedData
+            }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            let i: u64 = 0u64
+            while i < len {
+                out.push(data[offset + i])
+                i += 1u64
+            }
+            let step: u64 = if len <= WORD_LEN { WORD_LEN } else { pad32_len(len) }
+            let end_pos: u64 = offset + step
+            DecodedItem { token: .FixedBytes(move out), next_head: end_pos, max_end: end_pos }
+        }
+        .Bytes => {
+            let dyn_off: u64 = read_u32_word_at(data, offset) catch {
+                AbiError.TruncatedData => fail .TruncatedData,
+                _ => fail .InvalidOffset,
+            }
+            let blen: u64 = read_u32_word_at(data, dyn_off) catch {
+                AbiError.TruncatedData => fail .TruncatedData,
+                _ => fail .InvalidLength,
+            }
+            let body_start: u64 = dyn_off + WORD_LEN
+            if body_start > n || blen > n - body_start {
+                fail .InvalidLength
+            }
+            let out: Vec<u8> = Vec.with_capacity(blen)
+            let i: u64 = 0u64
+            while i < blen {
+                out.push(data[body_start + i])
+                i += 1u64
+            }
+            let padded_len: u64 = pad32_len(blen)
+            let tail_end: u64 = if padded_len <= n - body_start {
+                body_start + padded_len
+            } else {
+                body_start + blen
+            }
+            let next_h: u64 = offset + WORD_LEN
+            DecodedItem {
+                token: .Bytes(move out),
+                next_head: next_h,
+                max_end: u64_max(next_h, tail_end),
+            }
+        }
+        .String => {
+            let dyn_off: u64 = read_u32_word_at(data, offset) catch {
+                AbiError.TruncatedData => fail .TruncatedData,
+                _ => fail .InvalidOffset,
+            }
+            let slen: u64 = read_u32_word_at(data, dyn_off) catch {
+                AbiError.TruncatedData => fail .TruncatedData,
+                _ => fail .InvalidLength,
+            }
+            let body_start: u64 = dyn_off + WORD_LEN
+            if body_start > n || slen > n - body_start {
+                fail .InvalidLength
+            }
+            // Lossy UTF-8 decoding matches `ethabi 18.0.0` (`String::from_utf8_lossy`).
+            let text: str = std.text.from_utf8_lossy(data[body_start..body_start + slen])
+            let padded_len: u64 = pad32_len(slen)
+            let tail_end: u64 = if padded_len <= n - body_start {
+                body_start + padded_len
+            } else {
+                body_start + slen
+            }
+            let next_h: u64 = offset + WORD_LEN
+            DecodedItem {
+                token: .String(move text),
+                next_head: next_h,
+                max_end: u64_max(next_h, tail_end),
+            }
+        }
+        .Array(elem_box) => {
+            let len_off: u64 = read_u32_word_at(data, offset) catch {
+                AbiError.TruncatedData => fail .TruncatedData,
+                _ => fail .InvalidOffset,
+            }
+            let count: u64 = read_u32_word_at(data, len_off) catch {
+                AbiError.TruncatedData => fail .TruncatedData,
+                _ => fail .InvalidLength,
+            }
+            let tail_start: u64 = len_off + WORD_LEN
+            if tail_start > n {
+                fail .TruncatedData
+            }
+            let tail: [u8] = data[tail_start..n]
+            let elem_head: u64 = elem_box.view().head_size()
+            if elem_head > 0u64 {
+                if count > tail.len() / elem_head {
+                    fail .InvalidLength
+                }
+            } else if count > MAX_ZERO_SIZE_ARRAY_LEN {
+                fail .InvalidLength
+            }
+            let tokens: Vec<Token> = Vec.with_capacity(count)
+            let cur_off: u64 = 0u64
+            let inner_max: u64 = 0u64
+            let i: u64 = 0u64
+            while i < count {
+                let item: DecodedItem = decode_param_at(elem_box.view(), tail, cur_off, depth + 1u64)?
+                cur_off = item.next_head
+                inner_max = u64_max(inner_max, item.max_end)
+                tokens.push(move item.token)
+                i += 1u64
+            }
+            let next_h: u64 = offset + WORD_LEN
+            DecodedItem {
+                token: .Array(move tokens),
+                next_head: next_h,
+                max_end: u64_max(next_h, tail_start + inner_max),
+            }
+        }
+        .FixedArray { elem, len } => {
+            let is_dyn: bool = elem.view().is_dynamic()
+            if is_dyn {
+                let dyn_off: u64 = read_u32_word_at(data, offset) catch {
+                    AbiError.TruncatedData => fail .TruncatedData,
+                    _ => fail .InvalidOffset,
+                }
+                if dyn_off > n {
+                    fail .InvalidOffset
+                }
+                let tail: [u8] = data[dyn_off..n]
+                let elem_head: u64 = elem.view().head_size()
+                if elem_head > 0u64 && len > tail.len() / elem_head {
+                    fail .InvalidLength
+                }
+                let tokens: Vec<Token> = Vec.with_capacity(len)
+                let cur_off: u64 = 0u64
+                let inner_max: u64 = 0u64
+                let i: u64 = 0u64
+                while i < len {
+                    let item: DecodedItem = decode_param_at(elem.view(), tail, cur_off, depth + 1u64)?
+                    cur_off = item.next_head
+                    inner_max = u64_max(inner_max, item.max_end)
+                    tokens.push(move item.token)
+                    i += 1u64
+                }
+                let next_h: u64 = offset + WORD_LEN
+                DecodedItem {
+                    token: .FixedArray(move tokens),
+                    next_head: next_h,
+                    max_end: u64_max(next_h, dyn_off + inner_max),
+                }
+            } else {
+                let tokens: Vec<Token> = Vec.with_capacity(len)
+                let cur_off: u64 = offset
+                let inner_max: u64 = offset
+                let i: u64 = 0u64
+                while i < len {
+                    let item: DecodedItem = decode_param_at(elem.view(), data, cur_off, depth + 1u64)?
+                    cur_off = item.next_head
+                    inner_max = u64_max(inner_max, item.max_end)
+                    tokens.push(move item.token)
+                    i += 1u64
+                }
+                DecodedItem {
+                    token: .FixedArray(move tokens),
+                    next_head: cur_off,
+                    max_end: inner_max,
+                }
+            }
+        }
+        .Tuple(fields) => {
+            let is_dyn: bool = param.is_dynamic()
+            let flen: u64 = fields.len()
+            if is_dyn {
+                let dyn_off: u64 = read_u32_word_at(data, offset) catch {
+                    AbiError.TruncatedData => fail .TruncatedData,
+                    _ => fail .InvalidOffset,
+                }
+                if dyn_off > n {
+                    fail .InvalidOffset
+                }
+                let tail: [u8] = data[dyn_off..n]
+                let tokens: Vec<Token> = Vec.with_capacity(flen)
+                let cur_off: u64 = 0u64
+                let inner_max: u64 = 0u64
+                let i: u64 = 0u64
+                while i < flen {
+                    let item: DecodedItem = decode_param_at(fields[i], tail, cur_off, depth + 1u64)?
+                    cur_off = item.next_head
+                    inner_max = u64_max(inner_max, item.max_end)
+                    tokens.push(move item.token)
+                    i += 1u64
+                }
+                let next_h: u64 = offset + WORD_LEN
+                DecodedItem {
+                    token: .Tuple(move tokens),
+                    next_head: next_h,
+                    max_end: u64_max(next_h, dyn_off + inner_max),
+                }
+            } else {
+                let tokens: Vec<Token> = Vec.with_capacity(flen)
+                let cur_off: u64 = offset
+                let inner_max: u64 = offset
+                let i: u64 = 0u64
+                while i < flen {
+                    let item: DecodedItem = decode_param_at(fields[i], data, cur_off, depth + 1u64)?
+                    cur_off = item.next_head
+                    inner_max = u64_max(inner_max, item.max_end)
+                    tokens.push(move item.token)
+                    i += 1u64
+                }
+                DecodedItem {
+                    token: .Tuple(move tokens),
+                    next_head: cur_off,
+                    max_end: inner_max,
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_with_end(types: [ParamType], data: [u8]) -> (Vec<Token>, u64) fails { AbiError } {
+    let ntypes: u64 = types.len()
+    if data.is_empty() {
+        let all_empty_valid: bool = true
+        let k: u64 = 0u64
+        while k < ntypes {
+            if !types[k].is_empty_bytes_valid_encoding() {
+                all_empty_valid = false
+                break
+            }
+            k += 1u64
+        }
+        if !all_empty_valid {
+            fail .EmptyInput
+        }
+    }
+
+    let tokens: Vec<Token> = Vec.with_capacity(ntypes)
+    let cur_off: u64 = 0u64
+    let max_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ntypes {
+        let item: DecodedItem = decode_param_at(types[i], data, cur_off, 0u64)?
+        cur_off = item.next_head
+        max_end = u64_max(max_end, item.max_end)
+        tokens.push(move item.token)
+        i += 1u64
+    }
+    (move tokens, max_end)
+}
+
+/// Decode ABI-encoded bytes into `Vec<Token>` according to `types`
+/// (tolerating trailing bytes, matching `ethabi::decode`).
+pub fn decode(types: [ParamType], data: [u8]) -> Vec<Token> fails { AbiError } {
+    let res: (Vec<Token>, u64) = decode_with_end(types, data)?
+    move res.0
+}
+
+/// Decode ABI-encoded bytes into `Vec<Token>`, failing with `AbiError.TrailingBytes`
+/// if any bytes remain unread after the decoded heads and tails (matching `ethabi::decode_whole`).
+pub fn decode_whole(types: [ParamType], data: [u8]) -> Vec<Token> fails { AbiError } {
+    let res: (Vec<Token>, u64) = decode_with_end(types, data)?
+    if res.1 != data.len() {
+        fail .TrailingBytes
+    }
+    move res.0
+}
+
+/// Verify the leading 4-byte `expected_selector` on `calldata` and decode `calldata[4..]`.
+pub fn decode_call(
+    expected_selector: Selector,
+    types: [ParamType],
+    calldata: [u8],
+) -> Vec<Token> fails { AbiError } {
+    let sel: Selector = selector_from_calldata(calldata)?
+    if sel != expected_selector {
+        fail .SelectorMismatch
+    }
+    decode(types, calldata[SELECTOR_LEN..calldata.len()])?
+}
+
+/// Verify the leading 4-byte `expected_selector` on `calldata` and decode `calldata[4..]`
+/// with strict `decode_whole` trailing-byte rejection.
+pub fn decode_call_whole(
+    expected_selector: Selector,
+    types: [ParamType],
+    calldata: [u8],
+) -> Vec<Token> fails { AbiError } {
+    let sel: Selector = selector_from_calldata(calldata)?
+    if sel != expected_selector {
+        fail .SelectorMismatch
+    }
+    decode_whole(types, calldata[SELECTOR_LEN..calldata.len()])?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Solidity Non-Standard Tight Packing (`encode_packed` / `encode_packed_typed`)
+// ---------------------------------------------------------------------------
+
+priv fn push_token_packed_array_elem(t: Token, mut out: std.bytes.Bytes) {
+    // Per Solidity ABI spec (Non-Standard Packed Mode), array elements are
+    // padded to 32 bytes (with no length prefix), while top-level values are tightly packed.
+    match t {
+        .Address(addr) => {
+            let i: u64 = 0u64
+            while i < 12u64 {
+                out.push_byte(0u8)
+                i += 1u64
+            }
+            out.push_bytes(addr.bytes)
+        }
+        .Bool(b) => {
+            let i: u64 = 0u64
+            while i < 31u64 {
+                out.push_byte(0u8)
+                i += 1u64
+            }
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        }
+        .Uint(u) => out.push_bytes(u.to_be_bytes()),
+        .Int(x) => out.push_bytes(x.to_be_bytes()),
+        .FixedBytes(bytes) => {
+            let sl: [u8] = bytes.view_of()
+            out.push_bytes(sl)
+            let pad: u64 = pad32_len(sl.len()) - sl.len()
+            let i: u64 = 0u64
+            while i < pad {
+                out.push_byte(0u8)
+                i += 1u64
+            }
+        }
+        _ => push_token_packed_top(t, mut out),
+    }
+}
+
+priv fn push_token_packed_top(t: Token, mut out: std.bytes.Bytes) {
+    match t {
+        .Address(addr) => out.push_bytes(addr.bytes),
+        .Bool(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        .Uint(u) => out.push_bytes(u.to_be_bytes()),
+        .Int(x) => out.push_bytes(x.to_be_bytes()),
+        .FixedBytes(bytes) => out.push_bytes(bytes.view_of()),
+        .Bytes(bytes) => out.push_bytes(bytes.view_of()),
+        .String(s) => out.push_str(s),
+        .Array(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                push_token_packed_array_elem(items[i], mut out)
+                i += 1u64
+            }
+        }
+        .FixedArray(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                push_token_packed_array_elem(items[i], mut out)
+                i += 1u64
+            }
+        }
+        .Tuple(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                push_token_packed_top(items[i], mut out)
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Append Solidity `abi.encodePacked` tight-packed bytes for `tokens` into `out`.
+/// Addresses occupy 20 bytes, bools 1 byte, raw bytes/strings/fixed-bytes without
+/// length or padding, and `Uint`/`Int` 32 bytes (use `encode_packed_typed` for
+/// narrower integer widths such as `uint24` or `uint160`).
+pub fn encode_packed_into(tokens: [Token], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+    while i < n {
+        push_token_packed_top(tokens[i], mut out)
+        i += 1u64
+    }
+}
+
+/// Encode `tokens` in Solidity `abi.encodePacked` tight-packed format.
+pub fn encode_packed(tokens: [Token]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_packed_into(tokens, mut out)
+    out.into_vec()
+}
+
+priv fn push_typed_packed_top(pt: ParamType, t: Token, mut out: std.bytes.Bytes) fails { AbiError } {
+    match pt {
+        .Address => {
+            let .Some(addr) = t.as_address() else { fail .TypeMismatch }
+            out.push_bytes(addr.bytes)
+        }
+        .Bool => {
+            let .Some(b) = t.as_bool() else { fail .TypeMismatch }
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        }
+        .Uint(bits) => {
+            if bits < 8u64 || bits > 256u64 || (bits & 7u64) != 0u64 {
+                fail .InvalidBitWidth
+            }
+            let .Some(u) = t.as_uint() else { fail .TypeMismatch }
+            let width: u64 = bits >> 3u64
+            let raw: [u8; 32] = u.to_be_bytes()
+            out.push_bytes(raw[WORD_LEN - width..WORD_LEN])
+        }
+        .Int(bits) => {
+            if bits < 8u64 || bits > 256u64 || (bits & 7u64) != 0u64 {
+                fail .InvalidBitWidth
+            }
+            let .Some(x) = t.as_int() else { fail .TypeMismatch }
+            let width: u64 = bits >> 3u64
+            let raw: [u8; 32] = x.to_be_bytes()
+            out.push_bytes(raw[WORD_LEN - width..WORD_LEN])
+        }
+        .FixedBytes(width) => {
+            let .Some(sl) = t.as_fixed_bytes_view() else { fail .TypeMismatch }
+            if sl.len() > width {
+                fail .InvalidFixedBytesLength
+            }
+            out.push_bytes(sl)
+            let rem: u64 = width - sl.len()
+            let i: u64 = 0u64
+            while i < rem {
+                out.push_byte(0u8)
+                i += 1u64
+            }
+        }
+        .Bytes => {
+            let .Some(sl) = t.as_bytes_view() else { fail .TypeMismatch }
+            out.push_bytes(sl)
+        }
+        .String => {
+            let .Some(s) = t.as_str() else { fail .TypeMismatch }
+            out.push_str(s)
+        }
+        .Array(_) => {
+            if t is .Array(items) {
+                let i: u64 = 0u64
+                let n: u64 = items.len()
+                while i < n {
+                    push_token_packed_array_elem(items[i], mut out)
+                    i += 1u64
+                }
+            } else {
+                fail .TypeMismatch
+            }
+        }
+        .FixedArray { elem: _, len } => {
+            if t is .FixedArray(items) {
+                if items.len() != len {
+                    fail .TypeMismatch
+                }
+                let i: u64 = 0u64
+                while i < len {
+                    push_token_packed_array_elem(items[i], mut out)
+                    i += 1u64
+                }
+            } else {
+                fail .TypeMismatch
+            }
+        }
+        .Tuple(ptypes) => {
+            if t is .Tuple(items) {
+                if items.len() != ptypes.len() {
+                    fail .TypeMismatch
+                }
+                let i: u64 = 0u64
+                let n: u64 = items.len()
+                while i < n {
+                    push_typed_packed_top(ptypes[i], items[i], mut out)?
+                    i += 1u64
+                }
+            } else {
+                fail .TypeMismatch
+            }
+        }
+    }
+}
+
+/// Encode `tokens` in Solidity `abi.encodePacked` tight-packed format using exact
+/// `ParamType` integer widths (e.g. Uniswap V3 path `address, uint24, address` -> 43 bytes).
+pub fn encode_packed_typed(types: [ParamType], tokens: [Token]) -> Vec<u8> fails { AbiError } {
+    if types.len() != tokens.len() {
+        fail .TypeMismatch
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = types.len()
+    while i < n {
+        push_typed_packed_top(types[i], tokens[i], mut out)?
+        i += 1u64
+    }
+    out.into_vec()
+}

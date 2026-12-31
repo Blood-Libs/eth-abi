@@ -1,0 +1,1273 @@
+/// Core Ethereum ABI types: `Word`, `Address`, `Selector`, `U256`, `I256`,
+/// `ParamType`, `Token`, zero-allocation `AbiError`, and formatting/hex helpers.
+namespace eth_abi
+
+// ---------------------------------------------------------------------------
+// Constants & Limits
+// ---------------------------------------------------------------------------
+
+/// Byte width of an Ethereum ABI word (`32` bytes / `256` bits).
+pub const WORD_LEN: u64 = 32u64
+
+/// Byte width of an Ethereum address (`20` bytes / `160` bits).
+pub const ADDRESS_LEN: u64 = 20u64
+
+/// Byte width of an Ethereum 4-byte function selector.
+pub const SELECTOR_LEN: u64 = 4u64
+
+/// Maximum nesting depth allowed for recursive `ParamType` / `Token` encoding,
+/// decoding, and signature parsing to prevent stack exhaustion on hostile inputs.
+pub const MAX_NESTING_DEPTH: u64 = 32u64
+
+/// Maximum elements allowed in a single decoded dynamic array when elements
+/// have zero static head size (anti-DoS guard).
+pub const MAX_ZERO_SIZE_ARRAY_LEN: u64 = 65_536u64
+
+priv const HEX_LOWER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation error type for all `eth_abi` encoding, decoding, parsing,
+/// and signature operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum AbiError {
+    /// Empty byte slice cannot decode non-empty-valid ABI parameters.
+    EmptyInput,
+    /// Wire data violates ABI structural rules (e.g. non-zero upper offset bits).
+    InvalidData,
+    /// Input ended before completing a 32-byte word or dynamic payload.
+    TruncatedData,
+    /// Dynamic head offset overflows `u32` or points outside the current frame.
+    InvalidOffset,
+    /// Dynamic length word overflows `u32` or exceeds available payload bytes.
+    InvalidLength,
+    /// Boolean ABI word is neither `0` nor `1`.
+    InvalidBool,
+    /// Non-zero bytes found in the high 12 bytes of a strict address word.
+    InvalidAddressPadding,
+    /// Extra unread trailing bytes remain in `decode_whole`.
+    TrailingBytes,
+    /// Function signature does not match the expected 4-byte selector.
+    SelectorMismatch,
+    /// Malformed human-readable function or event signature.
+    InvalidSignature,
+    /// Malformed Solidity ABI parameter type string.
+    InvalidParamType,
+    /// Invalid hexadecimal digit or unexpected hex length.
+    InvalidHex,
+    /// Invalid integer bit width (must be `8..=256` and a multiple of `8`).
+    InvalidBitWidth,
+    /// Invalid `bytesM` width (must be `1..=32` for canonical Solidity types).
+    InvalidFixedBytesLength,
+    /// `Token` variant does not match the expected `ParamType`.
+    TypeMismatch,
+    /// Caller-provided output slice is too small for the encoded wire output.
+    BufferTooSmall,
+    /// Invalid UTF-8 encountered during strict UTF-8 view decoding.
+    InvalidUtf8,
+    /// Recursive tuple/array nesting exceeded `MAX_NESTING_DEPTH`.
+    DepthLimitExceeded,
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Hex & Alignment Helpers
+// ---------------------------------------------------------------------------
+
+/// Round `len` up to the next multiple of `32` bytes (`0` -> `0`).
+@inline(always)
+pub fn pad32_len(len: u64) -> u64 {
+    let rem: u64 = len & 31u64
+    if rem == 0u64 { len } else { len + (32u64 - rem) }
+}
+
+/// Number of 32-byte ABI words needed to hold `len` bytes (`0` -> `0`).
+@inline(always)
+pub fn words_for_len(len: u64) -> u64 {
+    if len == 0u64 { 0u64 } else { ((len - 1u64) >> 5u64) + 1u64 }
+}
+
+@inline(always)
+priv fn hex_nibble(b: u8) -> u8 fails { AbiError } {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        b - 0x61u8 + 10u8
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        b - 0x41u8 + 10u8
+    } else {
+        fail .InvalidHex
+    }
+}
+
+/// Decode a hexadecimal byte slice (with optional `0x` / `0X` prefix) into `dst`.
+/// Fails with `AbiError.InvalidHex` if the decoded length does not equal `dst.len()`.
+pub fn hex_decode_exact_into(src: [u8], mut dst: [u8]) fails { AbiError } {
+    let n: u64 = src.len()
+    let start: u64 = if n >= 2u64 && src[0u64] == 0x30u8 && (src[1u64] == 0x78u8 || src[1u64] == 0x58u8) {
+        2u64
+    } else {
+        0u64
+    }
+    let hex_len: u64 = n - start
+    if hex_len != dst.len() * 2u64 {
+        fail .InvalidHex
+    }
+    let i: u64 = 0u64
+    let dlen: u64 = dst.len()
+    while i < dlen {
+        let hi: u8 = hex_nibble(src[start + i * 2u64])?
+        let lo: u8 = hex_nibble(src[start + i * 2u64 + 1u64])?
+        dst[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+}
+
+/// Decode a hexadecimal string (ignoring ASCII whitespace, optional `0x` prefix)
+/// into an owned `Vec<u8>`.
+pub fn hex_decode(s: str) -> Vec<u8> fails { AbiError } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let start: u64 = 0u64
+    while start < n && (b[start] == 0x20u8 || b[start] == 0x09u8 || b[start] == 0x0Au8 || b[start] == 0x0Du8) {
+        start += 1u64
+    }
+    if start + 2u64 <= n && b[start] == 0x30u8 && (b[start + 1u64] == 0x78u8 || b[start + 1u64] == 0x58u8) {
+        start += 2u64
+    }
+    let out: Vec<u8> = Vec.with_capacity((n - start) >> 1u64)
+    let have_hi: bool = false
+    let hi_nib: u8 = 0u8
+    let i: u64 = start
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 0x20u8 || ch == 0x09u8 || ch == 0x0Au8 || ch == 0x0Du8 {
+            i += 1u64
+            continue
+        }
+        let nib: u8 = hex_nibble(ch)?
+        if !have_hi {
+            hi_nib = nib
+            have_hi = true
+        } else {
+            out.push((hi_nib << 4u8) | nib)
+            have_hi = false
+        }
+        i += 1u64
+    }
+    if have_hi {
+        fail .InvalidHex
+    }
+    out
+}
+
+/// Encode raw bytes as lowercase hexadecimal into `dst` (must be at least `src.len() * 2` bytes).
+pub fn hex_encode_into(src: [u8], mut dst: [u8]) -> u64 fails { AbiError } {
+    let slen: u64 = src.len()
+    let need: u64 = slen * 2u64
+    if dst.len() < need {
+        fail .BufferTooSmall
+    }
+    let i: u64 = 0u64
+    while i < slen {
+        let v: u8 = src[i]
+        dst[i * 2u64] = HEX_LOWER[(v >> 4u8).to_u64()]
+        dst[i * 2u64 + 1u64] = HEX_LOWER[(v & 0x0Fu8).to_u64()]
+        i += 1u64
+    }
+    need
+}
+
+/// Encode raw bytes as a lowercase hexadecimal string without `0x` prefix.
+pub fn hex_encode(src: [u8]) -> str {
+    let slen: u64 = src.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen * 2u64)
+    let i: u64 = 0u64
+    while i < slen {
+        let v: u8 = src[i]
+        out.push_byte(HEX_LOWER[(v >> 4u8).to_u64()])
+        out.push_byte(HEX_LOWER[(v & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Word, Address, Selector (Zero-Alloc Copy Value Types)
+// ---------------------------------------------------------------------------
+
+/// 32-byte Ethereum ABI word (`[u8; 32]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Word {
+    pub bytes: [u8; 32],
+}
+
+/// Zeroed 32-byte ABI word.
+@inline(always)
+pub fn Word.zero() -> Word {
+    Word { bytes: [0u8; 32] }
+}
+
+/// Construct a `Word` from a 32-byte array.
+@inline(always)
+pub fn Word.from_bytes(bytes: [u8; 32]) -> Word {
+    Word { bytes }
+}
+
+/// Construct a `Word` from a 32-byte slice.
+@inline
+pub fn Word.from_slice(src: [u8]) -> Word fails { AbiError } {
+    if src.len() != WORD_LEN {
+        fail .InvalidData
+    }
+    let b: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut b, src)
+    Word { bytes: b }
+}
+
+/// Construct a `Word` by right-aligning a big-endian `u32` (matching `ethabi::util::pad_u32`).
+@inline
+pub fn Word.from_u32(v: u32) -> Word {
+    let b: [u8; 32] = [0u8; 32]
+    std.bytes.store_u32_be_slice(mut b, 28u64, v)
+    Word { bytes: b }
+}
+
+/// Construct a `Word` by right-aligning a big-endian `u64`.
+@inline
+pub fn Word.from_u64(v: u64) -> Word {
+    let b: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_be_slice(mut b, 24u64, v)
+    Word { bytes: b }
+}
+
+/// Parse a 64-hex-char `Word` (with optional `0x` prefix).
+pub fn Word.from_hex(s: str) -> Word fails { AbiError } {
+    let b: [u8; 32] = [0u8; 32]
+    hex_decode_exact_into(s, mut b)?
+    Word { bytes: b }
+}
+
+/// Format as lowercase 64-char hex without `0x` prefix.
+pub fn Word.to_hex(w: Word) -> str {
+    hex_encode(w.bytes)
+}
+
+/// 20-byte Ethereum address (`[u8; 20]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Address {
+    pub bytes: [u8; 20],
+}
+
+/// Zero Ethereum address (`0x0000...0000`).
+@inline(always)
+pub fn Address.zero() -> Address {
+    Address { bytes: [0u8; 20] }
+}
+
+/// Construct an `Address` from a 20-byte array.
+@inline(always)
+pub fn Address.from_bytes(bytes: [u8; 20]) -> Address {
+    Address { bytes }
+}
+
+/// Construct an `Address` from a 20-byte slice.
+@inline
+pub fn Address.from_slice(src: [u8]) -> Address fails { AbiError } {
+    if src.len() != ADDRESS_LEN {
+        fail .InvalidData
+    }
+    let b: [u8; 20] = [0u8; 20]
+    let _ = std.slice.copy_bytes(mut b, src)
+    Address { bytes: b }
+}
+
+/// Parse a 40-hex-char Ethereum address (with optional `0x` prefix).
+pub fn Address.from_hex(s: str) -> Address fails { AbiError } {
+    let b: [u8; 20] = [0u8; 20]
+    hex_decode_exact_into(s, mut b)?
+    Address { bytes: b }
+}
+
+/// True iff all 20 address bytes are zero.
+@inline
+pub fn Address.is_zero(a: Address) -> bool {
+    let lo: u64 = std.bytes.load_u64_le(a.bytes, 0u64)
+    let mid: u64 = std.bytes.load_u64_le(a.bytes, 8u64)
+    let hi: u32 = std.bytes.load_u32_le(a.bytes, 16u64)
+    (lo | mid | hi.to_u64()) == 0u64
+}
+
+/// Format as lowercase 40-char hex without `0x` prefix (matching `ethabi::Token::Display`).
+pub fn Address.to_hex(a: Address) -> str {
+    hex_encode(a.bytes)
+}
+
+/// 4-byte Ethereum function selector (`keccak256(canonical_sig)[0..4]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Selector {
+    pub bytes: [u8; 4],
+}
+
+/// Construct a `Selector` from 4 bytes.
+@inline(always)
+pub fn Selector.from_bytes(bytes: [u8; 4]) -> Selector {
+    Selector { bytes }
+}
+
+/// Construct a `Selector` from a big-endian `u32` (e.g. `0xa9059cbb`).
+@inline(always)
+pub fn Selector.from_u32(v: u32) -> Selector {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut b, 0u64, v)
+    Selector { bytes: b }
+}
+
+/// Convert a `Selector` to a big-endian `u32`.
+@inline(always)
+pub fn Selector.to_u32(s: Selector) -> u32 {
+    std.bytes.load_u32_be(s.bytes, 0u64)
+}
+
+/// Parse an 8-hex-char selector (with optional `0x` prefix).
+pub fn Selector.from_hex(s: str) -> Selector fails { AbiError } {
+    let b: [u8; 4] = [0u8; 4]
+    hex_decode_exact_into(s, mut b)?
+    Selector { bytes: b }
+}
+
+/// Format selector as lowercase 8-char hex without `0x` prefix.
+pub fn Selector.to_hex(s: Selector) -> str {
+    hex_encode(s.bytes)
+}
+
+// ---------------------------------------------------------------------------
+// U256 & I256 (Exact 256-Bit Big-Endian Limb Arithmetic & Two's Complement)
+// ---------------------------------------------------------------------------
+
+/// Unsigned 256-bit integer stored as four big-endian `u64` limbs
+/// (`w0` most significant .. `w3` least significant).
+/// Field declaration order gives exact unsigned lexicographical `Ord`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct U256 {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+}
+
+/// `0` as `U256`.
+@inline(always)
+pub fn U256.zero() -> U256 {
+    U256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+/// `1` as `U256`.
+@inline(always)
+pub fn U256.one() -> U256 {
+    U256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 1u64 }
+}
+
+/// `2^256 - 1` as `U256`.
+@inline(always)
+pub fn U256.max() -> U256 {
+    U256 {
+        w0: 0xFFFF_FFFF_FFFF_FFFFu64,
+        w1: 0xFFFF_FFFF_FFFF_FFFFu64,
+        w2: 0xFFFF_FFFF_FFFF_FFFFu64,
+        w3: 0xFFFF_FFFF_FFFF_FFFFu64,
+    }
+}
+
+/// Construct `U256` from a `u64`.
+@inline(always)
+pub fn U256.from_u64(v: u64) -> U256 {
+    U256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: v }
+}
+
+/// Construct `U256` from a 128-bit value split into high and low `u64` halves.
+@inline(always)
+pub fn U256.from_u128_parts(hi: u64, lo: u64) -> U256 {
+    U256 { w0: 0u64, w1: 0u64, w2: hi, w3: lo }
+}
+
+/// Construct `U256` from four big-endian `u64` limbs (`w0` MSB .. `w3` LSB).
+@inline(always)
+pub fn U256.from_limbs(w0: u64, w1: u64, w2: u64, w3: u64) -> U256 {
+    U256 { w0, w1, w2, w3 }
+}
+
+/// Decode `U256` from a 32-byte big-endian array.
+@inline(always)
+pub fn U256.from_be_bytes(b: [u8; 32]) -> U256 {
+    U256 {
+        w0: std.bytes.load_u64_be(b, 0u64),
+        w1: std.bytes.load_u64_be(b, 8u64),
+        w2: std.bytes.load_u64_be(b, 16u64),
+        w3: std.bytes.load_u64_be(b, 24u64),
+    }
+}
+
+/// Decode `U256` from a `Word`.
+@inline(always)
+pub fn U256.from_word(w: Word) -> U256 {
+    U256.from_be_bytes(w.bytes)
+}
+
+/// Decode `U256` directly from `data[at..at + 32]` in big-endian order.
+@inline(always)
+pub fn U256.from_be_slice(data: [u8], at: u64) -> U256 fails { AbiError } {
+    if at > data.len() || data.len() - at < WORD_LEN {
+        fail .TruncatedData
+    }
+    U256 {
+        w0: std.bytes.load_u64_be(data, at),
+        w1: std.bytes.load_u64_be(data, at + 8u64),
+        w2: std.bytes.load_u64_be(data, at + 16u64),
+        w3: std.bytes.load_u64_be(data, at + 24u64),
+    }
+}
+
+/// Encode `U256` into a 32-byte big-endian array.
+@inline(always)
+pub fn U256.to_be_bytes(u: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_be_slice(mut out, 0u64, u.w0)
+    std.bytes.store_u64_be_slice(mut out, 8u64, u.w1)
+    std.bytes.store_u64_be_slice(mut out, 16u64, u.w2)
+    std.bytes.store_u64_be_slice(mut out, 24u64, u.w3)
+    out
+}
+
+/// Encode `U256` as a 32-byte `Word`.
+@inline(always)
+pub fn U256.to_word(u: U256) -> Word {
+    Word { bytes: u.to_be_bytes() }
+}
+
+/// Write `U256` directly into `dst[at..at + 32]` in big-endian order.
+@inline(always)
+pub fn U256.write_be_into(u: U256, mut dst: [u8], at: u64) fails { AbiError } {
+    if at > dst.len() || dst.len() - at < WORD_LEN {
+        fail .BufferTooSmall
+    }
+    std.bytes.store_u64_be_slice(mut dst, at, u.w0)
+    std.bytes.store_u64_be_slice(mut dst, at + 8u64, u.w1)
+    std.bytes.store_u64_be_slice(mut dst, at + 16u64, u.w2)
+    std.bytes.store_u64_be_slice(mut dst, at + 24u64, u.w3)
+}
+
+/// True iff `u == 0`.
+@inline(always)
+pub fn U256.is_zero(u: U256) -> bool {
+    (u.w0 | u.w1 | u.w2 | u.w3) == 0u64
+}
+
+/// Convert `U256` to `u64` if it fits in 64 bits.
+@inline(always)
+pub fn U256.as_u64(u: U256) -> Option<u64> {
+    if (u.w0 | u.w1 | u.w2) == 0u64 {
+        .Some(u.w3)
+    } else {
+        .None
+    }
+}
+
+/// Convert `U256` to `u32` if it fits in 32 bits.
+@inline(always)
+pub fn U256.as_u32(u: U256) -> Option<u32> {
+    if (u.w0 | u.w1 | u.w2) == 0u64 && u.w3 <= 0xFFFF_FFFFu64 {
+        .Some(u.w3.to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Number of significant bits (`0` for zero, `1..=256` otherwise).
+pub fn U256.bit_len(u: U256) -> u64 {
+    if u.w0 != 0u64 {
+        256u64 - u.w0.leading_zeros()
+    } else if u.w1 != 0u64 {
+        192u64 - u.w1.leading_zeros()
+    } else if u.w2 != 0u64 {
+        128u64 - u.w2.leading_zeros()
+    } else if u.w3 != 0u64 {
+        64u64 - u.w3.leading_zeros()
+    } else {
+        0u64
+    }
+}
+
+/// True iff `u < 2^bits` (for `bits <= 256`).
+@inline
+pub fn U256.fits_bits(u: U256, bits: u64) -> bool {
+    if bits >= 256u64 {
+        true
+    } else {
+        u.bit_len() <= bits
+    }
+}
+
+/// Parse `U256` from a hex string of 1..=64 hex digits (optional `0x` prefix).
+pub fn U256.from_hex(s: str) -> U256 fails { AbiError } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let start: u64 = if n >= 2u64 && b[0u64] == 0x30u8 && (b[1u64] == 0x78u8 || b[1u64] == 0x58u8) {
+        2u64
+    } else {
+        0u64
+    }
+    let digits: u64 = n - start
+    if digits == 0u64 || digits > 64u64 {
+        fail .InvalidHex
+    }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let nib: u64 = hex_nibble(b[i])?.to_u64()
+        w0 = (w0 << 4u64) | (w1 >> 60u64)
+        w1 = (w1 << 4u64) | (w2 >> 60u64)
+        w2 = (w2 << 4u64) | (w3 >> 60u64)
+        w3 = (w3 << 4u64) | nib
+        i += 1u64
+    }
+    U256 { w0, w1, w2, w3 }
+}
+
+/// Format `U256` as canonical minimal lowercase hex (no `0x`, `"0"` for zero).
+pub fn U256.to_hex(u: U256) -> str {
+    if u.is_zero() {
+        return "0"
+    }
+    let raw: [u8; 32] = u.to_be_bytes()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let started: bool = false
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let byte: u8 = raw[i]
+        let hi: u8 = byte >> 4u8
+        let lo: u8 = byte & 0x0Fu8
+        if started || hi != 0u8 {
+            out.push_byte(HEX_LOWER[hi.to_u64()])
+            started = true
+        }
+        if started || lo != 0u8 {
+            out.push_byte(HEX_LOWER[lo.to_u64()])
+            started = true
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Signed 256-bit two's-complement integer (`int8`..`int256` on the ABI wire).
+/// Wraps the raw 256-bit big-endian bit pattern as `U256`, with exact sign-extension
+/// helpers and signed ordering.
+@derive(Copy, Eq, Hash, Show)
+pub struct I256 {
+    pub raw: U256,
+}
+
+/// `0` as `I256`.
+@inline(always)
+pub fn I256.zero() -> I256 {
+    I256 { raw: U256.zero() }
+}
+
+/// Minimum signed 256-bit value (`-2^255`).
+@inline(always)
+pub fn I256.min() -> I256 {
+    I256 { raw: U256.from_limbs(0x8000_0000_0000_0000u64, 0u64, 0u64, 0u64) }
+}
+
+/// Maximum signed 256-bit value (`2^255 - 1`).
+@inline(always)
+pub fn I256.max() -> I256 {
+    I256 {
+        raw: U256.from_limbs(
+            0x7FFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+        ),
+    }
+}
+
+/// Wrap raw two's-complement 256-bit pattern.
+@inline(always)
+pub fn I256.from_raw(raw: U256) -> I256 {
+    I256 { raw }
+}
+
+/// Extract raw two's-complement 256-bit pattern (matches `ethabi::Int`).
+@inline(always)
+pub fn I256.to_raw(x: I256) -> U256 {
+    x.raw
+}
+
+/// Exact sign-extended conversion from `i64` to 256-bit two's complement.
+@inline(always)
+pub fn I256.from_i64(v: i64) -> I256 {
+    let ext: u64 = if v < 0i64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    I256 { raw: U256 { w0: ext, w1: ext, w2: ext, w3: v.to_u64() } }
+}
+
+/// Decode `I256` from a 32-byte big-endian two's-complement array.
+@inline(always)
+pub fn I256.from_be_bytes(b: [u8; 32]) -> I256 {
+    I256 { raw: U256.from_be_bytes(b) }
+}
+
+/// Decode `I256` directly from `data[at..at + 32]` in big-endian two's complement.
+@inline(always)
+pub fn I256.from_be_slice(data: [u8], at: u64) -> I256 fails { AbiError } {
+    I256 { raw: U256.from_be_slice(data, at)? }
+}
+
+/// Encode `I256` as a 32-byte big-endian two's-complement array.
+@inline(always)
+pub fn I256.to_be_bytes(x: I256) -> [u8; 32] {
+    x.raw.to_be_bytes()
+}
+
+/// Write `I256` directly into `dst[at..at + 32]`.
+@inline(always)
+pub fn I256.write_be_into(x: I256, mut dst: [u8], at: u64) fails { AbiError } {
+    x.raw.write_be_into(mut dst, at)?
+}
+
+/// True iff `x < 0` (MSB bit 255 is set).
+@inline(always)
+pub fn I256.is_negative(x: I256) -> bool {
+    (x.raw.w0 >> 63u64) != 0u64
+}
+
+/// True iff `x == 0`.
+@inline(always)
+pub fn I256.is_zero(x: I256) -> bool {
+    x.raw.is_zero()
+}
+
+/// Convert `I256` to `i64` if it is canonically sign-extended and fits in `i64`.
+@inline
+pub fn I256.as_i64(x: I256) -> Option<i64> {
+    let sign_bit: u64 = x.raw.w3 >> 63u64
+    let expected_ext: u64 = if sign_bit != 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    if x.raw.w0 == expected_ext && x.raw.w1 == expected_ext && x.raw.w2 == expected_ext {
+        .Some(x.raw.w3.to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Two's-complement wrapping negation (`-x mod 2^256`).
+@overflow(wrap)
+pub fn I256.neg_wrapping(x: I256) -> I256 {
+    let n3: u64 = (~x.raw.w3) + 1u64
+    let c3: u64 = if n3 == 0u64 { 1u64 } else { 0u64 }
+    let n2: u64 = (~x.raw.w2) + c3
+    let c2: u64 = if c3 == 1u64 && n2 == 0u64 { 1u64 } else { 0u64 }
+    let n1: u64 = (~x.raw.w1) + c2
+    let c1: u64 = if c2 == 1u64 && n1 == 0u64 { 1u64 } else { 0u64 }
+    let n0: u64 = (~x.raw.w0) + c1
+    I256 { raw: U256 { w0: n0, w1: n1, w2: n2, w3: n3 } }
+}
+
+/// Absolute value as `U256` (exact even for `I256.min()`, returning `2^255`).
+pub fn I256.abs_u256(x: I256) -> U256 {
+    if x.is_negative() {
+        x.neg_wrapping().raw
+    } else {
+        x.raw
+    }
+}
+
+/// Sign-extend a lower `bits`-wide two's-complement integer (`8..=256`) up to 256 bits.
+@overflow(wrap)
+pub fn I256.sign_extend(raw: U256, bits: u64) -> I256 fails { AbiError } {
+    if bits == 0u64 || bits > 256u64 {
+        fail .InvalidBitWidth
+    }
+    if bits == 256u64 {
+        return I256 { raw }
+    }
+    let sign_pos: u64 = bits - 1u64
+    let is_neg: bool = if sign_pos < 64u64 {
+        ((raw.w3 >> sign_pos) & 1u64) != 0u64
+    } else if sign_pos < 128u64 {
+        ((raw.w2 >> (sign_pos - 64u64)) & 1u64) != 0u64
+    } else if sign_pos < 192u64 {
+        ((raw.w1 >> (sign_pos - 128u64)) & 1u64) != 0u64
+    } else {
+        ((raw.w0 >> (sign_pos - 192u64)) & 1u64) != 0u64
+    }
+    let fill: u64 = if is_neg { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    let w0: u64 = raw.w0
+    let w1: u64 = raw.w1
+    let w2: u64 = raw.w2
+    let w3: u64 = raw.w3
+    if bits < 64u64 {
+        let mask: u64 = (1u64 << bits) - 1u64
+        w3 = (w3 & mask) | (fill & (~mask))
+        w2 = fill
+        w1 = fill
+        w0 = fill
+    } else if bits == 64u64 {
+        w2 = fill
+        w1 = fill
+        w0 = fill
+    } else if bits < 128u64 {
+        let mask: u64 = (1u64 << (bits - 64u64)) - 1u64
+        w2 = (w2 & mask) | (fill & (~mask))
+        w1 = fill
+        w0 = fill
+    } else if bits == 128u64 {
+        w1 = fill
+        w0 = fill
+    } else if bits < 192u64 {
+        let mask: u64 = (1u64 << (bits - 128u64)) - 1u64
+        w1 = (w1 & mask) | (fill & (~mask))
+        w0 = fill
+    } else if bits == 192u64 {
+        w0 = fill
+    } else {
+        let mask: u64 = (1u64 << (bits - 192u64)) - 1u64
+        w0 = (w0 & mask) | (fill & (~mask))
+    }
+    I256 { raw: U256 { w0, w1, w2, w3 } }
+}
+
+/// True iff `x` fits cleanly in a signed `bits`-bit two's-complement integer (`8..=256`).
+pub fn I256.fits_bits(x: I256, bits: u64) -> bool {
+    if bits == 0u64 {
+        return false
+    }
+    if bits >= 256u64 {
+        return true
+    }
+    let ext: Result<I256, AbiError> = try I256.sign_extend(x.raw, bits)
+    if ext is .Ok(canonical) {
+        canonical == x
+    } else {
+        false
+    }
+}
+
+/// Signed comparison of two `I256` values.
+@inline
+pub fn I256.cmp(a: I256, b: I256) -> Ordering {
+    let a_neg: bool = a.is_negative()
+    let b_neg: bool = b.is_negative()
+    if a_neg && !b_neg {
+        Ordering.Less
+    } else if !a_neg && b_neg {
+        Ordering.Greater
+    } else {
+        a.raw.cmp(b.raw)
+    }
+}
+
+impl std.Ord for I256 {
+    @inline
+    fn cmp(a: I256, b: I256) -> Ordering {
+        I256.cmp(a, b)
+    }
+
+    @inline
+    fn unordered(_v: I256) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ParamType & Token (Full Parity with `ethabi 18.0.0`)
+// ---------------------------------------------------------------------------
+
+/// Ethereum Contract ABI parameter type descriptor (matching `ethabi::ParamType`).
+@derive(Eq, Show)
+pub enum ParamType {
+    /// 20-byte Ethereum address (`address`).
+    Address,
+    /// Dynamic byte array (`bytes`).
+    Bytes,
+    /// Signed integer of `N` bits (`int8`..`int256`).
+    Int(u64),
+    /// Unsigned integer of `N` bits (`uint8`..`uint256`).
+    Uint(u64),
+    /// Boolean (`bool`).
+    Bool,
+    /// Dynamic UTF-8 string (`string`).
+    String,
+    /// Dynamic array (`T[]`).
+    Array(Box<ParamType>),
+    /// Fixed-size byte array (`bytes1`..`bytes32`).
+    FixedBytes(u64),
+    /// Fixed-size array (`T[N]`).
+    FixedArray { elem: Box<ParamType>, len: u64 },
+    /// Struct / tuple (`(T1,T2,...)`).
+    Tuple(Vec<ParamType>),
+}
+
+/// Convenience constructor for `ParamType.Array(Box.new(move elem))`.
+pub fn ParamType.array(move elem: ParamType) -> ParamType {
+    ParamType.Array(Box.new(move elem))
+}
+
+/// Convenience constructor for `ParamType.FixedArray { elem: Box.new(move elem), len }`.
+pub fn ParamType.fixed_array(move elem: ParamType, len: u64) -> ParamType {
+    ParamType.FixedArray { elem: Box.new(move elem), len }
+}
+
+/// True iff an empty byte slice (`0x`) is a valid encoded form of `p`
+/// (matching `ethabi::ParamType::is_empty_bytes_valid_encoding`, plus empty tuples).
+pub fn ParamType.is_empty_bytes_valid_encoding(p: ParamType) -> bool {
+    match p {
+        .FixedBytes(len) => len == 0u64,
+        .FixedArray { elem: _, len } => len == 0u64,
+        .Tuple(fields) => {
+            let i: u64 = 0u64
+            let n: u64 = fields.len()
+            while i < n {
+                if !fields[i].is_empty_bytes_valid_encoding() {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// True iff `p` is encoded dynamically (offset word in head + payload in tail),
+/// matching Ethereum ABI Specification & `ethabi::ParamType::is_dynamic`.
+pub fn ParamType.is_dynamic(p: ParamType) -> bool {
+    match p {
+        .Bytes | .String | .Array(_) => true,
+        .FixedArray { elem, len: _ } => elem.view().is_dynamic(),
+        .Tuple(params) => {
+            let i: u64 = 0u64
+            let n: u64 = params.len()
+            while i < n {
+                if params[i].is_dynamic() {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Head size in bytes occupied by `p` inside its enclosing tuple/argument frame.
+/// Dynamic types occupy 1 word (`32` bytes for the offset); static tuples and
+/// fixed arrays occupy the sum of their elements' static head sizes.
+pub fn ParamType.head_size(p: ParamType) -> u64 {
+    match p {
+        .Address | .Bool | .Int(_) | .Uint(_) | .Bytes | .String | .Array(_) => WORD_LEN,
+        .FixedBytes(len) => {
+            if len == 0u64 { WORD_LEN } else { pad32_len(len) }
+        }
+        .FixedArray { elem, len } => {
+            if elem.view().is_dynamic() {
+                WORD_LEN
+            } else {
+                len * elem.view().head_size()
+            }
+        }
+        .Tuple(params) => {
+            if p.is_dynamic() {
+                return WORD_LEN
+            }
+            let sum: u64 = 0u64
+            let i: u64 = 0u64
+            let n: u64 = params.len()
+            while i < n {
+                sum += params[i].head_size()
+                i += 1u64
+            }
+            sum
+        }
+    }
+}
+
+/// Append canonical Solidity ABI type formatting into `out` (matching `ethabi::param_type::Writer`).
+pub fn format_param_type_into(p: ParamType, serialize_tuple_contents: bool, mut out: std.bytes.Bytes) {
+    match p {
+        .Address => out.push_str("address"),
+        .Bytes => out.push_str("bytes"),
+        .Bool => out.push_str("bool"),
+        .String => out.push_str("string"),
+        .FixedBytes(len) => {
+            out.push_str("bytes")
+            out.push_u64(len)
+        }
+        .Int(bits) => {
+            out.push_str("int")
+            out.push_u64(bits)
+        }
+        .Uint(bits) => {
+            out.push_str("uint")
+            out.push_u64(bits)
+        }
+        .Array(elem) => {
+            format_param_type_into(elem.view(), serialize_tuple_contents, mut out)
+            out.push_str("[]")
+        }
+        .FixedArray { elem, len } => {
+            format_param_type_into(elem.view(), serialize_tuple_contents, mut out)
+            out.push_byte(0x5Bu8) // '['
+            out.push_u64(len)
+            out.push_byte(0x5Du8) // ']'
+        }
+        .Tuple(params) => {
+            if serialize_tuple_contents {
+                out.push_byte(0x28u8) // '('
+                let i: u64 = 0u64
+                let n: u64 = params.len()
+                while i < n {
+                    if i > 0u64 {
+                        out.push_byte(0x2Cu8) // ','
+                    }
+                    format_param_type_into(params[i], serialize_tuple_contents, mut out)
+                    i += 1u64
+                }
+                out.push_byte(0x29u8) // ')'
+            } else {
+                out.push_str("tuple")
+            }
+        }
+    }
+}
+
+/// Format `ParamType` as its canonical ABI string (e.g. `"uint256"`, `"(address,bool)[]"`).
+pub fn ParamType.format_canonical(p: ParamType) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    format_param_type_into(p, true, mut out)
+    out.into_str_lossy()
+}
+
+/// Format `ParamType` for ABI JSON (`serialize_tuple_contents = false` prints `"tuple"`).
+pub fn ParamType.format_for_abi(p: ParamType, serialize_tuple_contents: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    format_param_type_into(p, serialize_tuple_contents, mut out)
+    out.into_str_lossy()
+}
+
+/// Ethereum ABI runtime value token (matching `ethabi::Token`).
+@derive(Eq, Show)
+pub enum Token {
+    /// 20-byte Ethereum address (`address`).
+    Address(Address),
+    /// Fixed-size byte array (`bytes1`..`bytes32`).
+    FixedBytes(Vec<u8>),
+    /// Dynamic byte array (`bytes`).
+    Bytes(Vec<u8>),
+    /// Signed 256-bit two's-complement integer (`int8`..`int256`).
+    Int(I256),
+    /// Unsigned 256-bit integer (`uint8`..`uint256`).
+    Uint(U256),
+    /// Boolean (`bool`).
+    Bool(bool),
+    /// Dynamic UTF-8 string (`string`).
+    String(str),
+    /// Fixed-size array (`T[N]`).
+    FixedArray(Vec<Token>),
+    /// Dynamic array (`T[]`).
+    Array(Vec<Token>),
+    /// Struct / tuple (`(T1,T2,...)`).
+    Tuple(Vec<Token>),
+}
+
+/// Convenience constructor for `Token.Uint(U256.from_u64(v))`.
+@inline(always)
+pub fn Token.uint_u64(v: u64) -> Token {
+    Token.Uint(U256.from_u64(v))
+}
+
+/// Convenience constructor for `Token.Int(I256.from_i64(v))`.
+@inline(always)
+pub fn Token.int_i64(v: i64) -> Token {
+    Token.Int(I256.from_i64(v))
+}
+
+/// Convenience constructor for `Token.Int(I256.from_raw(raw))`.
+@inline(always)
+pub fn Token.int_raw(raw: U256) -> Token {
+    Token.Int(I256.from_raw(raw))
+}
+
+/// True iff `t` uses dynamic head-offset + tail encoding (matching `ethabi::Token::is_dynamic`).
+pub fn Token.is_dynamic(t: Token) -> bool {
+    match t {
+        .Bytes(_) | .String(_) | .Array(_) => true,
+        .FixedArray(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                if items[i].is_dynamic() {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        .Tuple(items) => {
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                if items[i].is_dynamic() {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Check whether `t` matches `param_type` (exact parity with `ethabi::Token::type_check`,
+/// plus length check on `Tuple` so mismatched tuple arities return `false` safely).
+pub fn Token.type_check(t: Token, param_type: ParamType) -> bool {
+    match t {
+        .Address(_) => param_type is .Address,
+        .Bytes(_) => param_type is .Bytes,
+        .Int(_) => param_type is .Int(_),
+        .Uint(_) => param_type is .Uint(_),
+        .Bool(_) => param_type is .Bool,
+        .String(_) => param_type is .String,
+        .FixedBytes(bytes) => {
+            if param_type is .FixedBytes(size) {
+                size >= bytes.len()
+            } else {
+                false
+            }
+        }
+        .Array(items) => {
+            if param_type is .Array(elem_type) {
+                let i: u64 = 0u64
+                let n: u64 = items.len()
+                while i < n {
+                    if !items[i].type_check(elem_type.view()) {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .FixedArray(items) => {
+            if param_type is .FixedArray { elem, len } {
+                if items.len() != len {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < len {
+                    if !items[i].type_check(elem.view()) {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Tuple(items) => {
+            if param_type is .Tuple(ptypes) {
+                if items.len() != ptypes.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                let n: u64 = items.len()
+                while i < n {
+                    if !items[i].type_check(ptypes[i]) {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Check whether every token in `tokens` matches the corresponding `ParamType` in `param_types`.
+pub fn Token.types_check(tokens: [Token], param_types: [ParamType]) -> bool {
+    if tokens.len() != param_types.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+    while i < n {
+        if !tokens[i].type_check(param_types[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Non-consuming extractors for `Token` variants.
+pub fn Token.as_address(t: Token) -> Option<Address> {
+    if t is .Address(a) { .Some(a) } else { .None }
+}
+
+pub fn Token.as_bool(t: Token) -> Option<bool> {
+    if t is .Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn Token.as_uint(t: Token) -> Option<U256> {
+    if t is .Uint(u) { .Some(u) } else { .None }
+}
+
+pub fn Token.as_int(t: Token) -> Option<I256> {
+    if t is .Int(x) { .Some(x) } else { .None }
+}
+
+pub fn Token.as_bytes_view(t: Token) -> Option<[u8]> {
+    if t is .Bytes(b) { .Some(b.view_of()) } else { .None }
+}
+
+pub fn Token.as_fixed_bytes_view(t: Token) -> Option<[u8]> {
+    if t is .FixedBytes(b) { .Some(b.view_of()) } else { .None }
+}
+
+pub fn Token.as_str(t: Token) -> Option<view str> {
+    if t is .String(s) { .Some(s) } else { .None }
+}
+
+/// Owning extractors matching `ethabi::Token::into_*`.
+pub fn Token.into_address(move t: Token) -> Option<Address> {
+    if t is .Address(a) { .Some(a) } else { .None }
+}
+
+pub fn Token.into_bool(move t: Token) -> Option<bool> {
+    if t is .Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn Token.into_uint(move t: Token) -> Option<U256> {
+    if t is .Uint(u) { .Some(u) } else { .None }
+}
+
+pub fn Token.into_int(move t: Token) -> Option<I256> {
+    if t is .Int(x) { .Some(x) } else { .None }
+}
+
+pub fn Token.into_bytes(move t: Token) -> Option<Vec<u8>> {
+    if t is .Bytes(b) { .Some(move b) } else { .None }
+}
+
+pub fn Token.into_fixed_bytes(move t: Token) -> Option<Vec<u8>> {
+    if t is .FixedBytes(b) { .Some(move b) } else { .None }
+}
+
+pub fn Token.into_string(move t: Token) -> Option<str> {
+    if t is .String(s) { .Some(move s) } else { .None }
+}
+
+pub fn Token.into_array(move t: Token) -> Option<Vec<Token>> {
+    if t is .Array(items) { .Some(move items) } else { .None }
+}
+
+pub fn Token.into_fixed_array(move t: Token) -> Option<Vec<Token>> {
+    if t is .FixedArray(items) { .Some(move items) } else { .None }
+}
+
+pub fn Token.into_tuple(move t: Token) -> Option<Vec<Token>> {
+    if t is .Tuple(items) { .Some(move items) } else { .None }
+}
+
+/// Format a `Token` matching `ethabi::Token::Display` (hex for bytes/address/uint/int,
+/// `[a,b]` for arrays, `(a,b)` for tuples).
+pub fn Token.format_display(t: Token) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    format_token_into(t, mut out)
+    out.into_str_lossy()
+}
+
+priv fn format_token_into(t: Token, mut out: std.bytes.Bytes) {
+    match t {
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .String(s) => out.push_str(s),
+        .Address(a) => {
+            let i: u64 = 0u64
+            while i < 20u64 {
+                let v: u8 = a.bytes[i]
+                out.push_byte(HEX_LOWER[(v >> 4u8).to_u64()])
+                out.push_byte(HEX_LOWER[(v & 0x0Fu8).to_u64()])
+                i += 1u64
+            }
+        }
+        .Bytes(bytes) => {
+            let sl: [u8] = bytes.view_of()
+            let i: u64 = 0u64
+            let n: u64 = sl.len()
+            while i < n {
+                let v: u8 = sl[i]
+                out.push_byte(HEX_LOWER[(v >> 4u8).to_u64()])
+                out.push_byte(HEX_LOWER[(v & 0x0Fu8).to_u64()])
+                i += 1u64
+            }
+        }
+        .FixedBytes(bytes) => {
+            let sl: [u8] = bytes.view_of()
+            let i: u64 = 0u64
+            let n: u64 = sl.len()
+            while i < n {
+                let v: u8 = sl[i]
+                out.push_byte(HEX_LOWER[(v >> 4u8).to_u64()])
+                out.push_byte(HEX_LOWER[(v & 0x0Fu8).to_u64()])
+                i += 1u64
+            }
+        }
+        .Uint(u) => out.push_str(u.to_hex()),
+        .Int(x) => out.push_str(x.raw.to_hex()),
+        .Array(items) => {
+            out.push_byte(0x5Bu8) // '['
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                if i > 0u64 { out.push_byte(0x2Cu8) }
+                format_token_into(items[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(0x5Du8) // ']'
+        }
+        .FixedArray(items) => {
+            out.push_byte(0x5Bu8) // '['
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                if i > 0u64 { out.push_byte(0x2Cu8) }
+                format_token_into(items[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(0x5Du8) // ']'
+        }
+        .Tuple(items) => {
+            out.push_byte(0x28u8) // '('
+            let i: u64 = 0u64
+            let n: u64 = items.len()
+            while i < n {
+                if i > 0u64 { out.push_byte(0x2Cu8) }
+                format_token_into(items[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(0x29u8) // ')'
+        }
+    }
+}

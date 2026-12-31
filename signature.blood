@@ -1,0 +1,415 @@
+/// Human-readable Solidity ABI parameter type parser (`parse_param_type`,
+/// parity with `ethabi::param_type::Reader`) and function/event signature
+/// parser (`parse_function_signature`, `format_canonical_signature`).
+namespace eth_abi
+
+/// Parsed human-readable Ethereum function or event signature.
+@derive(Eq, Show)
+pub struct FunctionSignature {
+    pub name: str,
+    pub params: Vec<ParamType>,
+    pub selector: Selector,
+}
+
+/// Compute the 32-byte event topic0 hash for this signature.
+pub fn FunctionSignature.topic0(sig: FunctionSignature) -> Word {
+    long_signature(sig.name, sig.params.view_of())
+}
+
+/// Format this signature in canonical Solidity ABI form (`"transfer(address,uint256)"`).
+pub fn FunctionSignature.canonical(sig: FunctionSignature) -> str {
+    format_canonical_signature(sig.name, sig.params.view_of())
+}
+
+/// Format `"{name}({t0},{t1},...)"` in canonical Solidity ABI form.
+pub fn format_canonical_signature(name: str, params: [ParamType]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 32u64)
+    out.push_str(name)
+    out.push_byte(0x28u8) // '('
+    let i: u64 = 0u64
+    let n: u64 = params.len()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(0x2Cu8) // ','
+        }
+        format_param_type_into(params[i], true, mut out)
+        i += 1u64
+    }
+    out.push_byte(0x29u8) // ')'
+    out.into_str_lossy()
+}
+
+@inline(always)
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+@inline(always)
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x5Fu8 // '_'
+        || b == 0x24u8 // '$'
+}
+
+@inline(always)
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 0x30u8 && b <= 0x39u8)
+}
+
+@inline
+priv fn trim_range(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let lo: u64 = from
+    let hi: u64 = to
+    while lo < hi && is_ascii_space(b[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_space(b[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn parse_dec_u64(b: [u8], from: u64, to: u64) -> u64 fails { AbiError } {
+    if from >= to {
+        fail .InvalidParamType
+    }
+    let acc: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let ch: u8 = b[i]
+        if ch < 0x30u8 || ch > 0x39u8 {
+            fail .InvalidParamType
+        }
+        let d: u64 = (ch - 0x30u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidParamType
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+/// Find the matching `')'` for an opening `'('` at `open_idx`.
+priv fn find_matching_paren(b: [u8], open_idx: u64, to: u64) -> u64 fails { AbiError } {
+    let depth: u64 = 0u64
+    let i: u64 = open_idx
+    while i < to {
+        let ch: u8 = b[i]
+        if ch == 0x28u8 {
+            depth += 1u64
+            if depth > MAX_NESTING_DEPTH {
+                fail .DepthLimitExceeded
+            }
+        } else if ch == 0x29u8 {
+            if depth == 0u64 {
+                fail .InvalidParamType
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    fail .InvalidParamType
+}
+
+priv fn parse_scalar_type(b: [u8], from: u64, to: u64) -> ParamType fails { AbiError } {
+    let sl: [u8] = b[from..to]
+    let n: u64 = sl.len()
+    if n == 0u64 {
+        fail .InvalidParamType
+    }
+    if std.bytes.eq(sl, "address") {
+        return .Address
+    }
+    if std.bytes.eq(sl, "bool") {
+        return .Bool
+    }
+    if std.bytes.eq(sl, "bytes") {
+        return .Bytes
+    }
+    if std.bytes.eq(sl, "string") {
+        return .String
+    }
+    if std.bytes.eq(sl, "uint") {
+        return .Uint(256u64)
+    }
+    if std.bytes.eq(sl, "int") {
+        return .Int(256u64)
+    }
+    if std.bytes.eq(sl, "tuple") {
+        return .Tuple([])
+    }
+    if n > 4u64 && std.bytes.eq(sl[0u64..4u64], "uint") {
+        let bits: u64 = parse_dec_u64(b, from + 4u64, to)?
+        if bits < 8u64 || bits > 256u64 || (bits & 7u64) != 0u64 {
+            fail .InvalidBitWidth
+        }
+        return .Uint(bits)
+    }
+    if n > 3u64 && std.bytes.eq(sl[0u64..3u64], "int") {
+        let bits: u64 = parse_dec_u64(b, from + 3u64, to)?
+        if bits < 8u64 || bits > 256u64 || (bits & 7u64) != 0u64 {
+            fail .InvalidBitWidth
+        }
+        return .Int(bits)
+    }
+    if n > 5u64 && std.bytes.eq(sl[0u64..5u64], "bytes") {
+        let width: u64 = parse_dec_u64(b, from + 5u64, to)?
+        if width < 1u64 || width > 32u64 {
+            fail .InvalidFixedBytesLength
+        }
+        return .FixedBytes(width)
+    }
+    fail .InvalidParamType
+}
+
+/// Strip optional trailing Solidity parameter name and/or storage location
+/// (`memory`, `calldata`, `storage`, `indexed`) when `allow_names` is true.
+/// Returns the end index of the type expression itself (up through any `[...]` suffixes).
+priv fn strip_param_suffix_end(b: [u8], from: u64, to: u64, allow_names: bool) -> u64 fails { AbiError } {
+    if !allow_names {
+        return to
+    }
+    // Walk top-level type expression (parens + brackets + base ident).
+    let pos: u64 = from
+    if pos < to && b[pos] == 0x28u8 {
+        let close: u64 = find_matching_paren(b, pos, to)?
+        pos = close + 1u64
+    } else {
+        while pos < to && !is_ascii_space(b[pos]) && b[pos] != 0x5Bu8 {
+            pos += 1u64
+        }
+    }
+    // Consume any contiguous `[...]` array suffixes.
+    while pos < to && b[pos] == 0x5Bu8 {
+        let close_b: u64 = pos + 1u64
+        while close_b < to && b[close_b] != 0x5Du8 {
+            close_b += 1u64
+        }
+        if close_b >= to {
+            fail .InvalidParamType
+        }
+        pos = close_b + 1u64
+    }
+    let type_end: u64 = pos
+    // Remaining trailing tokens (if any) must be whitespace-separated valid identifiers
+    // (e.g., `memory`, `calldata`, `indexed`, and/or parameter name).
+    if pos < to {
+        if !is_ascii_space(b[pos]) {
+            fail .InvalidParamType
+        }
+        let word_count: u64 = 0u64
+        while pos < to {
+            while pos < to && is_ascii_space(b[pos]) {
+                pos += 1u64
+            }
+            if pos >= to {
+                break
+            }
+            if !is_ident_start(b[pos]) {
+                fail .InvalidParamType
+            }
+            pos += 1u64
+            while pos < to && is_ident_char(b[pos]) {
+                pos += 1u64
+            }
+            word_count += 1u64
+            if word_count > 3u64 {
+                fail .InvalidParamType
+            }
+        }
+    }
+    type_end
+}
+
+/// Parse a comma-separated parameter list inside `b[from..to]`.
+priv fn parse_param_list(
+    b: [u8],
+    from: u64,
+    to: u64,
+    depth: u64,
+    allow_names: bool,
+) -> Vec<ParamType> fails { AbiError } {
+    let trimmed: (u64, u64) = trim_range(b, from, to)
+    let lo: u64 = trimmed.0
+    let hi: u64 = trimmed.1
+    if lo == hi {
+        return []
+    }
+    let params: Vec<ParamType> = []
+    let item_start: u64 = lo
+    let pdepth: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let ch: u8 = b[i]
+        if ch == 0x28u8 {
+            pdepth += 1u64
+            if pdepth > MAX_NESTING_DEPTH {
+                fail .DepthLimitExceeded
+            }
+        } else if ch == 0x29u8 {
+            if pdepth == 0u64 {
+                fail .InvalidParamType
+            }
+            pdepth -= 1u64
+        } else if ch == 0x2Cu8 && pdepth == 0u64 {
+            let p: ParamType = parse_param_type_range(b, item_start, i, depth, allow_names)?
+            params.push(move p)
+            item_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if pdepth != 0u64 {
+        fail .InvalidParamType
+    }
+    let last_p: ParamType = parse_param_type_range(b, item_start, hi, depth, allow_names)?
+    params.push(move last_p)
+    params
+}
+
+priv fn parse_param_type_range(
+    b: [u8],
+    from: u64,
+    to: u64,
+    depth: u64,
+    allow_names: bool,
+) -> ParamType fails { AbiError } {
+    if depth > MAX_NESTING_DEPTH {
+        fail .DepthLimitExceeded
+    }
+    let trimmed: (u64, u64) = trim_range(b, from, to)
+    let lo: u64 = trimmed.0
+    let hi: u64 = trimmed.1
+    if lo >= hi {
+        fail .InvalidParamType
+    }
+    let type_hi: u64 = strip_param_suffix_end(b, lo, hi, allow_names)?
+
+    let cur_pos: u64 = lo
+    let cur_type: ParamType = if b[cur_pos] == 0x28u8 {
+        let close: u64 = find_matching_paren(b, cur_pos, type_hi)?
+        let inner: Vec<ParamType> = parse_param_list(b, cur_pos + 1u64, close, depth + 1u64, allow_names)?
+        cur_pos = close + 1u64
+        .Tuple(move inner)
+    } else {
+        let base_end: u64 = cur_pos
+        while base_end < type_hi && b[base_end] != 0x5Bu8 {
+            base_end += 1u64
+        }
+        let scalar: ParamType = parse_scalar_type(b, cur_pos, base_end)?
+        cur_pos = base_end
+        move scalar
+    }
+
+    // Wrap left-to-right array suffixes (`[]` and `[N]`).
+    let arr_depth: u64 = depth
+    while cur_pos < type_hi {
+        if b[cur_pos] != 0x5Bu8 {
+            fail .InvalidParamType
+        }
+        arr_depth += 1u64
+        if arr_depth > MAX_NESTING_DEPTH {
+            fail .DepthLimitExceeded
+        }
+        let close_b: u64 = cur_pos + 1u64
+        while close_b < type_hi && b[close_b] != 0x5Du8 {
+            close_b += 1u64
+        }
+        if close_b >= type_hi {
+            fail .InvalidParamType
+        }
+        if close_b == cur_pos + 1u64 {
+            cur_type = .Array(Box.new(move cur_type))
+        } else {
+            let fixed_len: u64 = parse_dec_u64(b, cur_pos + 1u64, close_b)?
+            cur_type = .FixedArray { elem: Box.new(move cur_type), len: fixed_len }
+        }
+        cur_pos = close_b + 1u64
+    }
+    cur_type
+}
+
+/// Parse a canonical Solidity ABI parameter type from bytes
+/// (e.g. `"uint256"`, `"(address,bool)[]"`, `"((uint256,bytes32)[],address)"`).
+pub fn parse_param_type_bytes(b: [u8]) -> ParamType fails { AbiError } {
+    parse_param_type_range(b, 0u64, b.len(), 0u64, false)?
+}
+
+/// Parse a canonical Solidity ABI parameter type from a string.
+pub fn parse_param_type(s: str) -> ParamType fails { AbiError } {
+    parse_param_type_bytes(s)?
+}
+
+/// Parse a human-readable Ethereum function or event signature such as:
+/// - `"transfer(address,uint256)"`
+/// - `"swap((address,uint256)[],bytes,bool)"`
+/// - `"function transfer(address to, uint256 value)"`
+/// - `"event Approval(address indexed owner, address indexed spender, uint256 value)"`
+///
+/// Validates the identifier name, parses all parameter types (stripping optional
+/// storage modifiers and parameter names), and computes the canonical 4-byte
+/// Keccak-256 function selector.
+pub fn parse_function_signature(sig: str) -> FunctionSignature fails { AbiError } {
+    let b: [u8] = sig
+    let trimmed: (u64, u64) = trim_range(b, 0u64, b.len())
+    let lo: u64 = trimmed.0
+    let hi: u64 = trimmed.1
+    if lo >= hi {
+        fail .InvalidSignature
+    }
+
+    // Optional leading `"function "` or `"event "` keyword.
+    if hi - lo > 9u64 && std.bytes.eq(b[lo..lo + 8u64], "function") && is_ascii_space(b[lo + 8u64]) {
+        lo += 8u64
+        while lo < hi && is_ascii_space(b[lo]) {
+            lo += 1u64
+        }
+    } else if hi - lo > 6u64 && std.bytes.eq(b[lo..lo + 5u64], "event") && is_ascii_space(b[lo + 5u64]) {
+        lo += 5u64
+        while lo < hi && is_ascii_space(b[lo]) {
+            lo += 1u64
+        }
+    }
+
+    // Find opening `'('`.
+    let open: u64 = lo
+    while open < hi && b[open] != 0x28u8 {
+        open += 1u64
+    }
+    if open >= hi {
+        fail .InvalidSignature
+    }
+    let name_range: (u64, u64) = trim_range(b, lo, open)
+    let nlo: u64 = name_range.0
+    let nhi: u64 = name_range.1
+    if nlo >= nhi || !is_ident_start(b[nlo]) {
+        fail .InvalidSignature
+    }
+    let k: u64 = nlo + 1u64
+    while k < nhi {
+        if !is_ident_char(b[k]) {
+            fail .InvalidSignature
+        }
+        k += 1u64
+    }
+
+    // Require matching `')'` at the very end of the signature.
+    let close: u64 = find_matching_paren(b, open, hi) catch {
+        AbiError.DepthLimitExceeded => fail .DepthLimitExceeded,
+        _ => fail .InvalidSignature,
+    }
+    if close + 1u64 != hi {
+        fail .InvalidSignature
+    }
+
+    let params: Vec<ParamType> = parse_param_list(b, open + 1u64, close, 1u64, true)?
+    let name_str: str = std.text.from_utf8_slice(b[nlo..nhi]) catch {
+        std.Malformed { .. } => fail .InvalidSignature,
+    }
+    let selector: Selector = short_signature(name_str, params.view_of())
+    FunctionSignature { name: move name_str, params: move params, selector }
+}

@@ -1,0 +1,620 @@
+/// Zero-allocation fast wire Ethereum ABI reader (`AbiCursor`) and encoder
+/// (`SliceAbiWriter`). All operations execute under `@budget(max_heap_allocs: 0)`
+/// directly over caller-owned `[u8]` / `mut [u8]` slices with full bounds checking.
+namespace eth_abi
+
+// ---------------------------------------------------------------------------
+// 1. Zero-Allocation `AbiCursor` (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation Ethereum ABI read cursor positioned within a frame
+/// (`base <= pos <= data.len()`).
+///
+/// Copy a cursor value to bookmark or fork reading across static and dynamic
+/// sub-frames. All relative dynamic offsets are resolved against `base`.
+@derive(Copy)
+pub struct AbiCursor {
+    priv data: [u8],
+    priv base: u64,
+    priv pos: u64,
+}
+
+/// Create an `AbiCursor` at offset `0` of `data` (frame base `0`).
+@inline(always)
+pub fn AbiCursor.new(data: [u8]) -> AbiCursor {
+    AbiCursor { data, base: 0u64, pos: 0u64 }
+}
+
+/// Create an `AbiCursor` whose frame starts at `base` within `data`.
+@inline
+pub fn AbiCursor.at_frame(data: [u8], base: u64) -> AbiCursor fails { AbiError } {
+    if base > data.len() {
+        fail .InvalidOffset
+    }
+    AbiCursor { data, base, pos: base }
+}
+
+/// Split 4-byte function selector and argument `AbiCursor` from Ethereum calldata.
+/// The returned cursor's frame starts at byte `0` of `calldata[4..]`.
+@inline
+pub fn AbiCursor.from_calldata(calldata: [u8]) -> (Selector, AbiCursor) fails { AbiError } {
+    if calldata.len() < SELECTOR_LEN {
+        fail .TruncatedData
+    }
+    let sel: Selector = Selector {
+        bytes: [calldata[0u64], calldata[1u64], calldata[2u64], calldata[3u64]],
+    }
+    (sel, AbiCursor { data: calldata[SELECTOR_LEN..calldata.len()], base: 0u64, pos: 0u64 })
+}
+
+/// Current head read offset relative to `base`.
+@inline(always)
+pub fn AbiCursor.head_offset(c: AbiCursor) -> u64 {
+    c.pos - c.base
+}
+
+/// Absolute byte position within the backing slice.
+@inline(always)
+pub fn AbiCursor.abs_pos(c: AbiCursor) -> u64 {
+    c.pos
+}
+
+/// Unread bytes remaining from `pos` to end of backing slice.
+@inline(always)
+pub fn AbiCursor.remaining(c: AbiCursor) -> u64 {
+    let n: u64 = c.data.len()
+    if c.pos >= n { 0u64 } else { n - c.pos }
+}
+
+/// Borrow the frame slice from `base` to the end of `data`.
+@inline(always)
+pub fn AbiCursor.frame_bytes(c: AbiCursor) -> [u8] {
+    c.data[c.base..c.data.len()]
+}
+
+/// Check that the high 28 bytes of the 32-byte word at `at` are zero and
+/// return the low big-endian `u32` as `u64` (exact `ethabi::decoder::as_usize` parity).
+@inline(always)
+priv fn read_u32_word_at(data: [u8], at: u64) -> u64 fails { AbiError } {
+    if at > data.len() || data.len() - at < WORD_LEN {
+        fail .TruncatedData
+    }
+    let w0: u64 = std.bytes.load_u64_be(data, at)
+    let w1: u64 = std.bytes.load_u64_be(data, at + 8u64)
+    let w2: u64 = std.bytes.load_u64_be(data, at + 16u64)
+    let w3: u64 = std.bytes.load_u64_be(data, at + 24u64)
+    if (w0 | w1 | w2 | (w3 >> 32u64)) != 0u64 {
+        fail .InvalidData
+    }
+    w3
+}
+
+/// Read the next raw 32-byte ABI word.
+@inline
+pub fn AbiCursor.read_word(mut c: AbiCursor) -> Word fails { AbiError } {
+    let p: u64 = c.pos
+    if p > c.data.len() || c.data.len() - p < WORD_LEN {
+        fail .TruncatedData
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, c.data[p..p + WORD_LEN])
+    c.pos = p + WORD_LEN
+    Word { bytes: out }
+}
+
+/// Read the next `bytes32` directly into `[u8; 32]`.
+@inline
+pub fn AbiCursor.read_bytes32(mut c: AbiCursor) -> [u8; 32] fails { AbiError } {
+    let p: u64 = c.pos
+    if p > c.data.len() || c.data.len() - p < WORD_LEN {
+        fail .TruncatedData
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, c.data[p..p + WORD_LEN])
+    c.pos = p + WORD_LEN
+    out
+}
+
+/// Read an `address` word (low 20 bytes, matching `ethabi 18.0.0`).
+@inline
+pub fn AbiCursor.read_address(mut c: AbiCursor) -> Address fails { AbiError } {
+    let p: u64 = c.pos
+    if p > c.data.len() || c.data.len() - p < WORD_LEN {
+        fail .TruncatedData
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let _ = std.slice.copy_bytes(mut out, c.data[p + 12u64..p + WORD_LEN])
+    c.pos = p + WORD_LEN
+    Address { bytes: out }
+}
+
+/// Read an `address` word strictly requiring the high 12 bytes to be zero.
+@inline
+pub fn AbiCursor.read_address_strict(mut c: AbiCursor) -> Address fails { AbiError } {
+    let p: u64 = c.pos
+    if p > c.data.len() || c.data.len() - p < WORD_LEN {
+        fail .TruncatedData
+    }
+    let hi0: u64 = std.bytes.load_u64_be(c.data, p)
+    let hi1: u32 = std.bytes.load_u32_be(c.data, p + 8u64)
+    if (hi0 | hi1.to_u64()) != 0u64 {
+        fail .InvalidAddressPadding
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let _ = std.slice.copy_bytes(mut out, c.data[p + 12u64..p + WORD_LEN])
+    c.pos = p + WORD_LEN
+    Address { bytes: out }
+}
+
+/// Read a strict `bool` word (`0` or `1` only; fails with `AbiError.InvalidBool` otherwise).
+@inline
+pub fn AbiCursor.read_bool(mut c: AbiCursor) -> bool fails { AbiError } {
+    let p: u64 = c.pos
+    if p > c.data.len() || c.data.len() - p < WORD_LEN {
+        fail .TruncatedData
+    }
+    let w0: u64 = std.bytes.load_u64_be(c.data, p)
+    let w1: u64 = std.bytes.load_u64_be(c.data, p + 8u64)
+    let w2: u64 = std.bytes.load_u64_be(c.data, p + 16u64)
+    let w3: u64 = std.bytes.load_u64_be(c.data, p + 24u64)
+    if (w0 | w1 | w2) != 0u64 || w3 > 1u64 {
+        fail .InvalidBool
+    }
+    c.pos = p + WORD_LEN
+    w3 == 1u64
+}
+
+/// Read an unsigned 256-bit integer (`uint8`..`uint256`).
+@inline
+pub fn AbiCursor.read_u256(mut c: AbiCursor) -> U256 fails { AbiError } {
+    let p: u64 = c.pos
+    let u: U256 = U256.from_be_slice(c.data, p)?
+    c.pos = p + WORD_LEN
+    u
+}
+
+/// Read a signed 256-bit two's-complement integer (`int8`..`int256`).
+@inline
+pub fn AbiCursor.read_i256(mut c: AbiCursor) -> I256 fails { AbiError } {
+    let p: u64 = c.pos
+    let x: I256 = I256.from_be_slice(c.data, p)?
+    c.pos = p + WORD_LEN
+    x
+}
+
+/// Read an unsigned 64-bit integer word (requiring high 24 bytes to be zero).
+@inline
+pub fn AbiCursor.read_u64(mut c: AbiCursor) -> u64 fails { AbiError } {
+    let p: u64 = c.pos
+    let u: U256 = U256.from_be_slice(c.data, p)?
+    let .Some(v) = u.as_u64() else { fail .InvalidData }
+    c.pos = p + WORD_LEN
+    v
+}
+
+/// Read an unsigned 32-bit integer word (requiring high 28 bytes to be zero).
+@inline
+pub fn AbiCursor.read_u32(mut c: AbiCursor) -> u32 fails { AbiError } {
+    let p: u64 = c.pos
+    let v: u64 = read_u32_word_at(c.data, p)?
+    c.pos = p + WORD_LEN
+    v.to_u32()
+}
+
+/// Read an unsigned 128-bit integer word as `(hi, lo)` (requiring high 16 bytes to be zero).
+@inline
+pub fn AbiCursor.read_u128_parts(mut c: AbiCursor) -> (u64, u64) fails { AbiError } {
+    let p: u64 = c.pos
+    let u: U256 = U256.from_be_slice(c.data, p)?
+    if (u.w0 | u.w1) != 0u64 {
+        fail .InvalidData
+    }
+    c.pos = p + WORD_LEN
+    (u.w2, u.w3)
+}
+
+/// Read a signed 64-bit integer word (requiring canonical 256-bit sign extension).
+@inline
+pub fn AbiCursor.read_i64(mut c: AbiCursor) -> i64 fails { AbiError } {
+    let p: u64 = c.pos
+    let x: I256 = I256.from_be_slice(c.data, p)?
+    let .Some(v) = x.as_i64() else { fail .InvalidData }
+    c.pos = p + WORD_LEN
+    v
+}
+
+/// Read a zero-copy slice of `len` bytes from a right-padded `bytesM` (`0 <= len <= 32`) head word.
+@inline
+pub fn AbiCursor.read_fixed_bytes_view(mut c: AbiCursor, len: u64) -> [u8] fails { AbiError } {
+    if len > WORD_LEN {
+        fail .InvalidFixedBytesLength
+    }
+    let p: u64 = c.pos
+    if p > c.data.len() || c.data.len() - p < len {
+        fail .TruncatedData
+    }
+    let view_slice: [u8] = c.data[p..p + len]
+    let next: u64 = p + WORD_LEN
+    c.pos = if next <= c.data.len() { next } else { c.data.len() }
+    view_slice
+}
+
+/// Read a dynamic head offset word relative to `c.base` and return the validated
+/// absolute byte offset `c.base + rel_offset` within `c.data`.
+@inline
+pub fn AbiCursor.read_offset(mut c: AbiCursor) -> u64 fails { AbiError } {
+    let p: u64 = c.pos
+    let rel: u64 = read_u32_word_at(c.data, p) catch {
+        AbiError.TruncatedData => fail .TruncatedData,
+        _ => fail .InvalidOffset,
+    }
+    let n: u64 = c.data.len()
+    if rel > n - c.base {
+        fail .InvalidOffset
+    }
+    c.pos = p + WORD_LEN
+    c.base + rel
+}
+
+/// Read a dynamic `bytes` (or `string`) parameter as a zero-copy `[u8]` slice view.
+@inline
+pub fn AbiCursor.read_bytes_view(mut c: AbiCursor) -> [u8] fails { AbiError } {
+    let target: u64 = c.read_offset()?
+    let blen: u64 = read_u32_word_at(c.data, target) catch {
+        AbiError.TruncatedData => fail .TruncatedData,
+        _ => fail .InvalidLength,
+    }
+    let body_start: u64 = target + WORD_LEN
+    let n: u64 = c.data.len()
+    if body_start > n || blen > n - body_start {
+        fail .InvalidLength
+    }
+    c.data[body_start..body_start + blen]
+}
+
+/// Read a dynamic `string` parameter as a zero-copy UTF-8-validated `[u8]` slice view.
+@inline
+pub fn AbiCursor.read_str_bytes(mut c: AbiCursor) -> [u8] fails { AbiError } {
+    let raw: [u8] = c.read_bytes_view()?
+    std.bytes.validate_utf8(raw) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+    raw
+}
+
+/// Follow a dynamic tuple or dynamic fixed-array offset word and return a child
+/// `AbiCursor` whose frame starts at that tail position.
+@inline
+pub fn AbiCursor.enter_tuple(mut c: AbiCursor) -> AbiCursor fails { AbiError } {
+    let target: u64 = c.read_offset()?
+    AbiCursor { data: c.data, base: target, pos: target }
+}
+
+/// Follow a dynamic array (`T[]`) offset word, read its element count `len`,
+/// and return `(elements_cursor, len)` where `elements_cursor` is framed at the
+/// start of element `0` (so offsets inside `T[]` resolve relative to element `0`).
+@inline
+pub fn AbiCursor.enter_array(mut c: AbiCursor) -> (AbiCursor, u64) fails { AbiError } {
+    let target: u64 = c.read_offset()?
+    let count: u64 = read_u32_word_at(c.data, target) catch {
+        AbiError.TruncatedData => fail .TruncatedData,
+        _ => fail .InvalidLength,
+    }
+    let body_start: u64 = target + WORD_LEN
+    if body_start > c.data.len() {
+        fail .TruncatedData
+    }
+    (AbiCursor { data: c.data, base: body_start, pos: body_start }, count)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Allocation `SliceAbiWriter` (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Saved head offset slot (`slot_pos`) paired with the frame base (`frame_base`)
+/// against which the dynamic tail offset will be patched.
+@derive(Copy, Eq, Show)
+pub struct OffsetSlot {
+    pub slot_pos: u64,
+    pub frame_base: u64,
+}
+
+/// Zero-allocation Ethereum ABI wire encoder writing into a caller-provided
+/// `mut [u8]` buffer under `@budget(max_heap_allocs: 0)`.
+@derive(Copy, Eq, Show)
+pub struct SliceAbiWriter {
+    pub pos: u64,
+    pub frame_base: u64,
+}
+
+/// Create a `SliceAbiWriter` at offset `0` with `frame_base = 0`.
+@inline(always)
+pub fn SliceAbiWriter.new() -> SliceAbiWriter {
+    SliceAbiWriter { pos: 0u64, frame_base: 0u64 }
+}
+
+/// Total number of bytes written so far.
+@inline(always)
+pub fn SliceAbiWriter.written_len(w: SliceAbiWriter) -> u64 {
+    w.pos
+}
+
+/// Reset writer to offset `0` to reuse the same destination buffer.
+@inline(always)
+pub fn SliceAbiWriter.reset(mut w: SliceAbiWriter) {
+    w.pos = 0u64
+    w.frame_base = 0u64
+}
+
+@inline(always)
+priv fn SliceAbiWriter.ensure(w: SliceAbiWriter, out: [u8], need: u64) fails { AbiError } {
+    if w.pos > out.len() || out.len() - w.pos < need {
+        fail .BufferTooSmall
+    }
+}
+
+/// Write a 4-byte function selector and set `frame_base = pos` (`4`) so all
+/// subsequent ABI head offsets are measured relative to the calldata arguments.
+@inline
+pub fn SliceAbiWriter.write_selector(mut w: SliceAbiWriter, mut out: [u8], sel: Selector) fails { AbiError } {
+    w.ensure(out, SELECTOR_LEN)?
+    let p: u64 = w.pos
+    out[p] = sel.bytes[0u64]
+    out[p + 1u64] = sel.bytes[1u64]
+    out[p + 2u64] = sel.bytes[2u64]
+    out[p + 3u64] = sel.bytes[3u64]
+    w.pos = p + SELECTOR_LEN
+    w.frame_base = w.pos
+}
+
+/// Start a new relative offset frame at the current position, returning the previous `frame_base`.
+@inline(always)
+pub fn SliceAbiWriter.begin_frame(mut w: SliceAbiWriter) -> u64 {
+    let prev: u64 = w.frame_base
+    w.frame_base = w.pos
+    prev
+}
+
+/// Restore a previously saved `frame_base`.
+@inline(always)
+pub fn SliceAbiWriter.end_frame(mut w: SliceAbiWriter, prev_base: u64) {
+    w.frame_base = prev_base
+}
+
+/// Write a raw 32-byte word.
+@inline
+pub fn SliceAbiWriter.write_word(mut w: SliceAbiWriter, mut out: [u8], word: Word) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    let _ = std.slice.copy_bytes(mut out[p..p + WORD_LEN], word.bytes)
+    w.pos = p + WORD_LEN
+}
+
+/// Write a raw `[u8; 32]` (`bytes32`).
+@inline
+pub fn SliceAbiWriter.write_bytes32(mut w: SliceAbiWriter, mut out: [u8], b: [u8; 32]) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    let _ = std.slice.copy_bytes(mut out[p..p + WORD_LEN], b)
+    w.pos = p + WORD_LEN
+}
+
+/// Write a 20-byte `Address` left-padded with 12 zero bytes.
+@inline
+pub fn SliceAbiWriter.write_address(mut w: SliceAbiWriter, mut out: [u8], addr: Address) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    std.bytes.store_u64_be_slice(mut out, p, 0u64)
+    std.bytes.store_u32_be_slice(mut out, p + 8u64, 0u32)
+    let _ = std.slice.copy_bytes(mut out[p + 12u64..p + WORD_LEN], addr.bytes)
+    w.pos = p + WORD_LEN
+}
+
+/// Write a `bool` word (`0` or `1` in byte 31, zero-padded left).
+@inline
+pub fn SliceAbiWriter.write_bool(mut w: SliceAbiWriter, mut out: [u8], b: bool) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    std.bytes.store_u64_be_slice(mut out, p, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 8u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 16u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 24u64, if b { 1u64 } else { 0u64 })
+    w.pos = p + WORD_LEN
+}
+
+/// Write a `u32` left-padded with zeros to 32 bytes.
+@inline
+pub fn SliceAbiWriter.write_u32(mut w: SliceAbiWriter, mut out: [u8], v: u32) fails { AbiError } {
+    w.write_u64(mut out, v.to_u64())?
+}
+
+/// Write a `u64` left-padded with zeros to 32 bytes.
+@inline
+pub fn SliceAbiWriter.write_u64(mut w: SliceAbiWriter, mut out: [u8], v: u64) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    std.bytes.store_u64_be_slice(mut out, p, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 8u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 16u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 24u64, v)
+    w.pos = p + WORD_LEN
+}
+
+/// Write a 128-bit unsigned integer `(hi, lo)` left-padded with zeros to 32 bytes.
+@inline
+pub fn SliceAbiWriter.write_u128_parts(mut w: SliceAbiWriter, mut out: [u8], hi: u64, lo: u64) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    std.bytes.store_u64_be_slice(mut out, p, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 8u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, p + 16u64, hi)
+    std.bytes.store_u64_be_slice(mut out, p + 24u64, lo)
+    w.pos = p + WORD_LEN
+}
+
+/// Write a `U256` in big-endian 32-byte word format.
+@inline
+pub fn SliceAbiWriter.write_u256(mut w: SliceAbiWriter, mut out: [u8], u: U256) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    std.bytes.store_u64_be_slice(mut out, p, u.w0)
+    std.bytes.store_u64_be_slice(mut out, p + 8u64, u.w1)
+    std.bytes.store_u64_be_slice(mut out, p + 16u64, u.w2)
+    std.bytes.store_u64_be_slice(mut out, p + 24u64, u.w3)
+    w.pos = p + WORD_LEN
+}
+
+/// Write a sign-extended `i64` in big-endian 32-byte two's-complement format.
+@inline
+pub fn SliceAbiWriter.write_i64(mut w: SliceAbiWriter, mut out: [u8], v: i64) fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let p: u64 = w.pos
+    let ext: u64 = if v < 0i64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    std.bytes.store_u64_be_slice(mut out, p, ext)
+    std.bytes.store_u64_be_slice(mut out, p + 8u64, ext)
+    std.bytes.store_u64_be_slice(mut out, p + 16u64, ext)
+    std.bytes.store_u64_be_slice(mut out, p + 24u64, v.to_u64())
+    w.pos = p + WORD_LEN
+}
+
+/// Write a signed `I256` in big-endian 32-byte two's-complement format.
+@inline
+pub fn SliceAbiWriter.write_i256(mut w: SliceAbiWriter, mut out: [u8], x: I256) fails { AbiError } {
+    w.write_u256(mut out, x.raw)?
+}
+
+/// Write fixed-size bytes right-padded with zeros to a 32-byte word boundary
+/// (empty input writes 0 bytes, matching `ethabi::encoder::fixed_bytes_append`).
+@inline
+pub fn SliceAbiWriter.write_fixed_bytes(mut w: SliceAbiWriter, mut out: [u8], src: [u8]) fails { AbiError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        return ()
+    }
+    let padded: u64 = pad32_len(slen)
+    w.ensure(out, padded)?
+    let p: u64 = w.pos
+    // Zero the final 32-byte word before copying so trailing padding is always 0x00.
+    let last_word: u64 = p + padded - WORD_LEN
+    std.bytes.store_u64_be_slice(mut out, last_word, 0u64)
+    std.bytes.store_u64_be_slice(mut out, last_word + 8u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, last_word + 16u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, last_word + 24u64, 0u64)
+    let _ = std.slice.copy_bytes(mut out[p..p + slen], src)
+    w.pos = p + padded
+}
+
+/// Reserve a 32-byte head offset slot for a dynamic parameter in the current frame.
+@inline
+pub fn SliceAbiWriter.reserve_offset(mut w: SliceAbiWriter, mut out: [u8]) -> OffsetSlot fails { AbiError } {
+    w.ensure(out, WORD_LEN)?
+    let slot: OffsetSlot = OffsetSlot { slot_pos: w.pos, frame_base: w.frame_base }
+    w.pos += WORD_LEN
+    slot
+}
+
+/// Reserve `count` consecutive 32-byte offset words (e.g. for `bytes[]` or dynamic tuple arrays)
+/// and return the starting absolute byte offset of slot `0`.
+@inline
+pub fn SliceAbiWriter.reserve_offset_array(
+    mut w: SliceAbiWriter,
+    mut out: [u8],
+    count: u64,
+) -> u64 fails { AbiError } {
+    if count > std.u64.MAX / WORD_LEN {
+        fail .BufferTooSmall
+    }
+    let need: u64 = count * WORD_LEN
+    w.ensure(out, need)?
+    let start: u64 = w.pos
+    w.pos = start + need
+    start
+}
+
+/// Patch a previously reserved offset slot at `slot_pos` with `w.pos - frame_base`.
+@inline
+pub fn SliceAbiWriter.patch_offset_at(
+    w: SliceAbiWriter,
+    mut out: [u8],
+    slot_pos: u64,
+    frame_base: u64,
+) fails { AbiError } {
+    if slot_pos > out.len() || out.len() - slot_pos < WORD_LEN || w.pos < frame_base {
+        fail .InvalidOffset
+    }
+    let rel: u64 = w.pos - frame_base
+    std.bytes.store_u64_be_slice(mut out, slot_pos, 0u64)
+    std.bytes.store_u64_be_slice(mut out, slot_pos + 8u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, slot_pos + 16u64, 0u64)
+    std.bytes.store_u64_be_slice(mut out, slot_pos + 24u64, rel)
+}
+
+/// Patch `slot` with the current tail offset relative to `slot.frame_base`.
+@inline
+pub fn SliceAbiWriter.patch_offset(
+    w: SliceAbiWriter,
+    mut out: [u8],
+    slot: OffsetSlot,
+) fails { AbiError } {
+    w.patch_offset_at(mut out, slot.slot_pos, slot.frame_base)?
+}
+
+/// Write a dynamic `bytes`/`string` tail body (`len` word + right-padded data bytes).
+@inline
+pub fn SliceAbiWriter.write_dynamic_bytes_body(
+    mut w: SliceAbiWriter,
+    mut out: [u8],
+    src: [u8],
+) fails { AbiError } {
+    w.write_u64(mut out, src.len())?
+    w.write_fixed_bytes(mut out, src)?
+}
+
+/// Patch `slot` and write a dynamic `bytes` tail body in one call.
+@inline
+pub fn SliceAbiWriter.write_bytes_tail(
+    mut w: SliceAbiWriter,
+    mut out: [u8],
+    slot: OffsetSlot,
+    src: [u8],
+) fails { AbiError } {
+    w.patch_offset(mut out, slot)?
+    w.write_dynamic_bytes_body(mut out, src)?
+}
+
+/// Patch `slot` and write a dynamic `string` tail body in one call.
+@inline
+pub fn SliceAbiWriter.write_str_tail(
+    mut w: SliceAbiWriter,
+    mut out: [u8],
+    slot: OffsetSlot,
+    s: str,
+) fails { AbiError } {
+    w.write_bytes_tail(mut out, slot, s)?
+}
+
+/// Patch `slot`, write dynamic array `len` word, push `frame_base = w.pos`
+/// (the start of element `0`), and return the previous `frame_base`.
+@inline
+pub fn SliceAbiWriter.begin_array_tail(
+    mut w: SliceAbiWriter,
+    mut out: [u8],
+    slot: OffsetSlot,
+    len: u64,
+) -> u64 fails { AbiError } {
+    w.patch_offset(mut out, slot)?
+    w.write_u64(mut out, len)?
+    w.begin_frame()
+}
+
+/// Patch `slot`, push `frame_base = w.pos` for a dynamic tuple or dynamic
+/// fixed-array tail, and return the previous `frame_base`.
+@inline
+pub fn SliceAbiWriter.begin_tuple_tail(
+    mut w: SliceAbiWriter,
+    mut out: [u8],
+    slot: OffsetSlot,
+) -> u64 fails { AbiError } {
+    w.patch_offset(mut out, slot)?
+    w.begin_frame()
+}
