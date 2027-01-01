@@ -1,0 +1,26 @@
+# eth-abi (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Ethereum Contract ABI codec & Keccak-256 signature engine: zero-alloc AbiCursor/SliceAbiWriter, streaming signatures, human-readable parser, encode_packed, @budget(max_heap_allocs: 0) & ethabi 18.0.0 parity
+
+- Version: v0.1.0
+- Package name: eth_abi
+- Install: `blood pkg add github:Blood-Libs/eth-abi@v0.1.0 --name eth_abi`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/eth-abi
+- Docs: https://blood-libs.github.io/eth-abi/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.282 ms vs Rust 0.640 ms (2.27x Rust/Blood)
+- WASM32: Blood 0.409 ms vs Rust 1.042 ms
+- Native ELF: Blood 191.7 KiB vs Rust 342.2 KiB (-44%)
+- Peak RSS: Blood 1852 KiB vs Rust 2192 KiB (-16%)
+
+## Modules (5 source files, 5370 LOC, 31 pub fn)
+- `codec.blood` (813 LOC, 11 pub fn, 0 pub types)
+- `cursor.blood` (620 LOC, 0 pub fn, 3 pub types)
+- `keccak.blood` (152 LOC, 9 pub fn, 0 pub types)
+- `signature.blood` (415 LOC, 4 pub fn, 1 pub types)
+- `types.blood` (1273 LOC, 7 pub fn, 13 pub types)
