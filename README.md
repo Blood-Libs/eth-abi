@@ -1,8 +1,18 @@
 # `eth_abi` — Pure Blood Zero-Alloc Ethereum Contract ABI, Keccak-256 & Wire Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/eth-abi@v0.1.0 --name eth_abi` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/eth-abi/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/eth-abi/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/eth-abi@v0.1.0 --name eth_abi`
+> **Docs & Benchmarks:** [blood-libs.github.io/eth-abi/](https://blood-libs.github.io/eth-abi/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.282 ms | 0.640 ms | **Blood 2.27× faster** |
+| WASM32 `Oz` gz | 14.7 KiB | 25.4 KiB | -42% |
+| Native ELF / RSS | 191.7 KiB / 1852 KiB | 342.2 KiB / 2192 KiB | -44% ELF |
+| LLVM Tests | 69/69 passed (0.90s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room **Ethereum Contract ABI** encoder, decoder, legacy Keccak-256
 signature calculator, human-readable Solidity signature parser, Solidity
